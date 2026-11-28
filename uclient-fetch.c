@@ -691,6 +691,7 @@ int main(int argc, char **argv)
 	char *tmp;
 	int i, ch;
 	int rc;
+	int signo = 0;
 	int af = -1;
 	int debug_level = 0;
 
@@ -950,7 +951,7 @@ int main(int argc, char **argv)
 	rc = init_request(cl);
 	if (!rc) {
 		/* no error received, we can enter main loop */
-		uloop_run();
+		signo = uloop_run();
 	} else {
 		fprintf(stderr, "Failed to send request: %s\n", strerror(rc));
 		error_ret = 4;
@@ -975,6 +976,11 @@ out:
 	}
 
 	free(auth_str);
+
+	if (signo) {
+		signal(signo, SIG_DFL);
+		raise(signo);
+	}
 
 	return error_ret;
 }
