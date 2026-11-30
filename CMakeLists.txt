@@ -68,7 +68,7 @@ CONFIGURE_FILE(
     @ONLY
 )
 
-INSTALL(FILES uclient.pc
+INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/uclient.pc
 	DESTINATION lib/pkgconfig
 )
 INSTALL(FILES uclient.h uclient-utils.h
