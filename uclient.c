@@ -64,7 +64,7 @@ __uclient_get_url(const struct uclient_backend *backend,
 	char *host_buf, *uri_buf, *auth_buf, *next;
 
 	url = calloc_a(sizeof(*url),
-		&host_buf, host_len + 1,
+		&host_buf, (size_t)host_len + 1,
 		&uri_buf, strlen(location) + 1,
 		&auth_buf, auth_str ? strlen(auth_str) + 1 : 0);
 
@@ -137,10 +137,10 @@ uclient_get_url_location(struct uclient_url *url, const char *location)
 {
 	struct uclient_url *new_url;
 	char *host_buf, *uri_buf, *auth_buf, *port_buf;
-	int host_len = strlen(url->host) + 1;
-	int auth_len = url->auth ? strlen(url->auth) + 1 : 0;
-	int port_len = url->port ? strlen(url->port) + 1 : 0;
-	int uri_len;
+	size_t host_len = strlen(url->host) + 1;
+	size_t auth_len = url->auth ? strlen(url->auth) + 1 : 0;
+	size_t port_len = url->port ? strlen(url->port) + 1 : 0;
+	size_t uri_len;
 
 	if (strstr(location, "://"))
 		return uclient_get_url(location, url->auth);
