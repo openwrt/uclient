@@ -762,7 +762,7 @@ static void uclient_http_headers_complete(struct uclient_http *uh)
 	uh->uc.meta = uh->meta.head;
 
 	uh->process_headers_t.cb = uclient_http_process_headers_cb;
-	uloop_timeout_set(&uh->process_headers_t, 1);
+	uloop_timeout_set(&uh->process_headers_t, 0);
 }
 
 static void uclient_parse_http_line(struct uclient_http *uh, char *data)
