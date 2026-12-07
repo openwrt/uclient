@@ -233,6 +233,18 @@ static void uclient_notify_eof(struct uclient_http *uh)
 			return;
 	}
 
+	/*
+	 * The connection was closed before a complete response header was
+	 * received, typically a reused keep-alive connection that the server
+	 * had already timed out. Report an error: an EOF would make the request
+	 * look complete, with no data and the status of the previous response.
+	 */
+	if (uh->state < HTTP_STATE_PROCESS_HEADERS) {
+		uh->state = HTTP_STATE_ERROR;
+		uclient_backend_set_error(&uh->uc, UCLIENT_ERROR_CONNECT);
+		return;
+	}
+
 	if (uclient_http_bodyless_response(uh) ||
 	    (uh->content_length < 0 && uh->read_chunked >= 0) ||
 	    uh->content_length == 0)
@@ -248,6 +260,7 @@ static void uclient_http_reset_state(struct uclient_http *uh)
 {
 	uh->seq++;
 	uclient_backend_reset_state(&uh->uc);
+	uh->uc.status_code = 0;
 	uh->read_chunked = -1;
 	uh->content_length = -1;
 	uh->eof = false;
