@@ -361,7 +361,7 @@ static struct uclient_url *uclient_http_request_url(struct uclient_http *uh)
 }
 
 static int
-uclient_http_add_auth_basic(struct uclient_http *uh)
+uclient_http_add_auth_basic(struct uclient_http *uh, FILE *f)
 {
 	struct uclient_url *url = uclient_http_request_url(uh);
 	int auth_len = strlen(url->auth);
@@ -375,7 +375,7 @@ uclient_http_add_auth_basic(struct uclient_http *uh)
 		return -ENOMEM;
 
 	base64_encode(url->auth, auth_len, auth_buf);
-	ustream_printf(uh->us, "Authorization: Basic %s\r\n", auth_buf);
+	fprintf(f, "Authorization: Basic %s\r\n", auth_buf);
 
 	return 0;
 }
@@ -521,7 +521,7 @@ static void add_field(char **buf, int *ofs, int *len, const char *name, const ch
 }
 
 static int
-uclient_http_add_auth_digest(struct uclient_http *uh)
+uclient_http_add_auth_digest(struct uclient_http *uh, FILE *f)
 {
 	struct uclient_url *url = uclient_http_request_url(uh);
 	const char *realm = NULL, *opaque = NULL;
@@ -649,7 +649,7 @@ uclient_http_add_auth_digest(struct uclient_http *uh)
 	if (opaque)
 		add_field(&buf, &ofs, &len, "opaque", opaque);
 
-	ustream_printf(uh->us, "Authorization: Digest nc=%s, qop=%s%s\r\n", data.nc, data.qop, buf);
+	fprintf(f, "Authorization: Digest nc=%s, qop=%s%s\r\n", data.nc, data.qop, buf);
 
 	free(buf);
 
@@ -660,7 +660,7 @@ fail:
 }
 
 static int
-uclient_http_add_auth_header(struct uclient_http *uh)
+uclient_http_add_auth_header(struct uclient_http *uh, FILE *f)
 {
 	if (!uclient_http_request_url(uh)->auth)
 		return 0;
@@ -670,9 +670,9 @@ uclient_http_add_auth_header(struct uclient_http *uh)
 	case AUTH_TYPE_NONE:
 		break;
 	case AUTH_TYPE_BASIC:
-		return uclient_http_add_auth_basic(uh);
+		return uclient_http_add_auth_basic(uh, f);
 	case AUTH_TYPE_DIGEST:
-		return uclient_http_add_auth_digest(uh);
+		return uclient_http_add_auth_digest(uh, f);
 	}
 
 	return 0;
@@ -685,6 +685,9 @@ uclient_http_send_headers(struct uclient_http *uh)
 	struct blob_attr *cur;
 	enum request_type req_type = uh->req_type;
 	bool literal_ipv6;
+	char *hdr = NULL;
+	size_t hdr_len = 0;
+	FILE *f;
 	int err;
 	size_t rem;
 
@@ -696,7 +699,12 @@ uclient_http_send_headers(struct uclient_http *uh)
 
 	literal_ipv6 = strchr(url->host, ':');
 
-	ustream_printf(uh->us,
+	/* build the whole header block first and write it in one piece */
+	f = open_memstream(&hdr, &hdr_len);
+	if (!f)
+		return -ENOMEM;
+
+	fprintf(f,
 		"%s %s HTTP/1.1\r\n"
 		"Host: %s%s%s%s%s\r\n",
 		request_types[req_type], url->location,
@@ -707,16 +715,25 @@ uclient_http_send_headers(struct uclient_http *uh)
 		url->port ? url->port : "");
 
 	blobmsg_for_each_attr(cur, uh->headers.head, rem)
-		ustream_printf(uh->us, "%s: %s\r\n", blobmsg_name(cur), (char *) blobmsg_data(cur));
+		fprintf(f, "%s: %s\r\n", blobmsg_name(cur), (char *) blobmsg_data(cur));
 
 	if (uclient_request_supports_body(uh->req_type))
-		ustream_printf(uh->us, "Transfer-Encoding: chunked\r\n");
+		fputs("Transfer-Encoding: chunked\r\n", f);
 
-	err = uclient_http_add_auth_header(uh);
+	err = uclient_http_add_auth_header(uh, f);
+	if (!err)
+		fputs("\r\n", f);
+
+	if (fclose(f) && !err)
+		err = -ENOMEM;
+
+	if (!err)
+		ustream_write(uh->us, hdr, hdr_len, false);
+
+	free(hdr);
+
 	if (err)
 		return err;
-
-	ustream_printf(uh->us, "\r\n");
 
 	uh->state = HTTP_STATE_HEADERS_SENT;
 
@@ -1157,9 +1174,22 @@ uclient_http_send_data(struct uclient *cl, const char *buf, unsigned int len)
 		return err;
 
 	if (len > 0) {
-		ustream_printf(uh->us, "%X\r\n", len);
-		ustream_write(uh->us, buf, len, false);
-		ustream_printf(uh->us, "\r\n");
+		char size[12];
+		int size_len = snprintf(size, sizeof(size), "%X\r\n", len);
+		char *chunk = malloc(size_len + len + 2);
+
+		/* write the chunk with its framing in one piece */
+		if (chunk) {
+			memcpy(chunk, size, size_len);
+			memcpy(chunk + size_len, buf, len);
+			memcpy(chunk + size_len + len, "\r\n", 2);
+			ustream_write(uh->us, chunk, size_len + len + 2, false);
+			free(chunk);
+		} else {
+			ustream_write(uh->us, size, size_len, false);
+			ustream_write(uh->us, buf, len, false);
+			ustream_write(uh->us, "\r\n", 2, false);
+		}
 	}
 
 	return len;
