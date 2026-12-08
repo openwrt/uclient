@@ -65,6 +65,13 @@ check that HTTP 404 errors are handled properly:
   $ uc -q http://127.0.0.1:1922/does-not-exist
   [8]
 
+check proxy environment settings and redirects:
+
+  $ CRAM= UCLIENT_FETCH=uclient-fetch UCLIENT_VALGRIND=1 \
+  >   "${CRAM_RUNNER:-cram}" "$TESTDIR/proxy.t.inc"
+  .
+  # Ran 1 tests, 0 skipped, 0 failed.
+
 check that SSL works:
 
   $ uc -q -O /dev/null 'https://www.openwrt.org'

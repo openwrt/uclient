@@ -4,6 +4,8 @@
     CI_CMAKE_EXTRA_BUILD_ARGS: -DWOLFSSL=on
 
   before_script:
+    - sudo apt-get update
+    - sudo apt-get install -y openssl socat
     - git clone -b $CI_WOLFSSL_TEST_BRANCH --depth 1 https://github.com/wolfSSL/wolfssl
     - |
       cd wolfssl &&
