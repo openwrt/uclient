@@ -36,6 +36,7 @@ enum uclient_error_code {
 	UCLIENT_ERROR_SSL_INVALID_CERT,
 	UCLIENT_ERROR_SSL_CN_MISMATCH,
 	UCLIENT_ERROR_MISSING_SSL_CONTEXT,
+	UCLIENT_ERROR_PROXY,
 	__UCLIENT_ERROR_MAX
 };
 
@@ -61,6 +62,9 @@ struct uclient_url {
 
 	const char *auth;
 };
+
+/* Select a proxy endpoint for the destination or return NULL to connect directly. */
+typedef const char *uclient_proxy_selector(const char *scheme_prefix, const char *host);
 
 struct uclient {
 	const struct uclient_backend *backend;
@@ -98,6 +102,8 @@ void uclient_free(struct uclient *cl);
 
 int uclient_set_url(struct uclient *cl, const char *url, const char *auth);
 int uclient_set_proxy_url(struct uclient *cl, const char *url_str, const char *auth_str);
+int uclient_set_url_with_proxy(struct uclient *cl, const char *url, const char *auth,
+			       uclient_proxy_selector *select_proxy);
 
 
 /**
@@ -130,8 +136,11 @@ extern const struct uclient_backend uclient_backend_http;
 
 int uclient_http_reset_headers(struct uclient *cl);
 int uclient_http_set_header(struct uclient *cl, const char *name, const char *value);
+/* A zero offset clears the generated Range header. */
+int uclient_http_set_range_offset(struct uclient *cl, uint64_t offset);
 int uclient_http_set_request_type(struct uclient *cl, const char *type);
 int uclient_http_redirect(struct uclient *cl);
+int uclient_http_redirect_with_proxy(struct uclient *cl, uclient_proxy_selector *select_proxy);
 
 static inline bool uclient_http_status_redirect(struct uclient *cl)
 {

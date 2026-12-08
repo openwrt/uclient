@@ -15,9 +15,14 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <stdio.h>
+#include <strings.h>
+
 #include <libubox/ustream-ssl.h>
+
 #include "uclient.h"
 #include "uclient-utils.h"
 #include "uclient-backend.h"
@@ -61,25 +66,28 @@ __uclient_get_url(const struct uclient_backend *backend,
 		  const char *location, const char *auth_str)
 {
 	struct uclient_url *url;
-	char *host_buf, *uri_buf, *auth_buf, *next;
+	char *host_buf, *uri_buf, *auth_buf, *hostname, *next;
+	bool query_only = location[0] == '?';
 
 	url = calloc_a(sizeof(*url),
 		&host_buf, host_len + 1,
-		&uri_buf, strlen(location) + 1,
+		&uri_buf, strlen(location) + 1 + query_only,
 		&auth_buf, auth_str ? strlen(auth_str) + 1 : 0);
 
 	if (!url)
 		return NULL;
 
 	url->backend = backend;
-	url->location = strcpy(uri_buf, location);
-	if (host)
-		url->host = strncpy(host_buf, host, host_len);
+	url->location = uri_buf;
+	if (query_only)
+		*uri_buf++ = '/';
+	strcpy(uri_buf, location);
+	hostname = strncpy(host_buf, host, host_len);
 
 	next = strchr(host_buf, '@');
 	if (next) {
 		*next = 0;
-		url->host = next + 1;
+		hostname = next + 1;
 
 		if (uclient_urldecode(host_buf, host_buf, false) < 0)
 			goto free;
@@ -91,23 +99,27 @@ __uclient_get_url(const struct uclient_backend *backend,
 		url->auth = strcpy(auth_buf, auth_str);
 
 	/* Literal IPv6 address */
-	if (*url->host == '[') {
-		url->host++;
-		next = strrchr(url->host, ']');
-		if (!next)
+	if (*hostname == '[') {
+		hostname++;
+		next = strrchr(hostname, ']');
+		if (!next || (next[1] && next[1] != ':'))
 			goto free;
 
 		*(next++) = 0;
 		if (*next == ':')
 			url->port = next + 1;
 	} else {
-		next = strrchr(url->host, ':');
+		next = strrchr(hostname, ':');
 		if (next) {
 			*next = 0;
 			url->port = next + 1;
 		}
 	}
 
+	if (!*hostname)
+		goto free;
+
+	url->host = hostname;
 	return url;
 
 free:
@@ -118,42 +130,93 @@ free:
 static const char *
 uclient_split_host(const char *base, int *host_len)
 {
-	char *next, *location;
+	*host_len = strcspn(base, "/?#");
+	base += *host_len;
 
-	next = strchr(base, '/');
-	if (next) {
-		location = next;
-		*host_len = next - base;
-	} else {
-		location = "/";
-		*host_len = strlen(base);
+	return *base == '/' || *base == '?' ? base : "/";
+}
+
+static const char *uclient_url_port(const struct uclient_url *url)
+{
+	const char *port = url->port;
+
+	if (!port)
+		return !strcmp(url->backend->prefix[url->prefix], "https://") ? "443" : "80";
+
+	if (!port[strspn(port, "0123456789")]) {
+		while (port[0] == '0' && port[1])
+			port++;
 	}
+	return port;
+}
 
-	return location;
+bool __hidden uclient_url_same_origin(const struct uclient_url *a, const struct uclient_url *b)
+{
+	return a->backend && a->backend == b->backend && a->prefix == b->prefix &&
+	       !strcasecmp(a->host, b->host) && !strcmp(uclient_url_port(a), uclient_url_port(b));
+}
+
+static struct uclient_url *
+uclient_get_redirect_url(const struct uclient_url *url, const char *location)
+{
+	struct uclient_url *next = uclient_get_url(location, NULL);
+
+	if (next && !next->auth && url->auth && uclient_url_same_origin(url, next)) {
+		free(next);
+		next = uclient_get_url(location, url->auth);
+	}
+	return next;
 }
 
 struct uclient_url __hidden *
-uclient_get_url_location(struct uclient_url *url, const char *location)
+uclient_get_url_location(struct uclient_url *url, const char *location, bool resolve_relative)
 {
 	struct uclient_url *new_url;
 	char *host_buf, *uri_buf, *auth_buf, *port_buf;
 	int host_len = strlen(url->host) + 1;
-	int auth_len = url->auth ? strlen(url->auth) + 1 : 0;
+	int auth_len = url->backend && url->auth ? strlen(url->auth) + 1 : 0;
 	int port_len = url->port ? strlen(url->port) + 1 : 0;
-	int uri_len;
+	size_t base_len = 0;
+	bool has_scheme, add_slash = false;
 
-	if (strstr(location, "://"))
-		return uclient_get_url(location, url->auth);
-
-	if (location[0] == '/')
-		uri_len = strlen(location) + 1;
+	if (resolve_relative)
+		has_scheme = location[strcspn(location, ":/?#")] == ':';
 	else
-		uri_len = strlen(url->location) + strlen(location) + 2;
+		has_scheme = strstr(location, "://") != NULL;
+
+	if (has_scheme)
+		return uclient_get_redirect_url(url, location);
+
+	if (url->backend && location[0] == '/' && location[1] == '/') {
+		const char *prefix = url->backend->prefix[url->prefix];
+		char *absolute;
+
+		if (asprintf(&absolute, "%.*s%s", (int)strlen(prefix) - 2, prefix, location) < 0)
+			return NULL;
+		new_url = uclient_get_redirect_url(url, absolute);
+		free(absolute);
+		return new_url;
+	}
+
+	/* Keep the original relative path handling for the legacy redirect API. */
+	if (!resolve_relative && location[0] != '/') {
+		base_len = strcspn(url->location, "?#");
+		add_slash = !base_len || url->location[base_len - 1] != '/';
+	} else if (!location[0] || location[0] == '#') {
+		base_len = strcspn(url->location, "#");
+		location = "";
+	} else if (location[0] != '/') {
+		base_len = strcspn(url->location, "?#");
+		if (location[0] != '?') {
+			while (base_len && url->location[base_len - 1] != '/')
+				base_len--;
+		}
+	}
 
 	new_url = calloc_a(sizeof(*url),
 		&host_buf, host_len,
 		&port_buf, port_len,
-		&uri_buf, uri_len,
+		&uri_buf, base_len + add_slash + strlen(location) + 1,
 		&auth_buf, auth_len);
 
 	if (!new_url)
@@ -164,25 +227,14 @@ uclient_get_url_location(struct uclient_url *url, const char *location)
 	new_url->host = strcpy(host_buf, url->host);
 	if (url->port)
 		new_url->port = strcpy(port_buf, url->port);
-	if (url->auth)
+	if (auth_len)
 		new_url->auth = strcpy(auth_buf, url->auth);
 
 	new_url->location = uri_buf;
-	if (location[0] == '/')
-		strcpy(uri_buf, location);
-	else {
-		int len = strcspn(url->location, "?#");
-		char *buf = uri_buf;
-
-		memcpy(buf, url->location, len);
-		if (buf[len - 1] != '/') {
-			buf[len] = '/';
-			len++;
-		}
-
-		buf += len;
-		strcpy(buf, location);
-	}
+	memcpy(uri_buf, url->location, base_len);
+	if (add_slash)
+		uri_buf[base_len++] = '/';
+	strcpy(uri_buf + base_len, location);
 
 	return new_url;
 }
@@ -274,24 +326,57 @@ struct uclient *uclient_new(const char *url_str, const char *auth_str, const str
 	return cl;
 }
 
+static struct uclient_url *
+uclient_get_proxy_target(const char *url_str, const char *auth_str)
+{
+	const char *host = strstr(url_str, "://");
+	const char *userinfo;
+	struct uclient_url *url;
+	int host_len;
+
+	if (!host)
+		return NULL;
+
+	host += 3;
+	uclient_split_host(host, &host_len);
+	url = __uclient_get_url(NULL, host, host_len, url_str, auth_str);
+	userinfo = memchr(host, '@', host_len);
+	if (url && userinfo) {
+		char *authority = (char *)url->location + (host - url_str);
+		const char *hostname = userinfo + 1;
+
+		strcpy(authority, hostname);
+	}
+	return url;
+}
+
+struct uclient_url __hidden *
+uclient_get_absolute_target(const struct uclient_url *url)
+{
+	const char *prefix = url->backend->prefix[url->prefix];
+	bool ipv6 = strchr(url->host, ':');
+	struct uclient_url *target;
+	char *absolute;
+
+	if (asprintf(&absolute, "%s%s%s%s%s%s%s", prefix, ipv6 ? "[" : "",
+		     url->host, ipv6 ? "]" : "", url->port ? ":" : "",
+		     url->port ? url->port : "", url->location) < 0)
+		return NULL;
+
+	target = uclient_get_proxy_target(absolute, url->auth);
+	free(absolute);
+	return target;
+}
+
 int uclient_set_proxy_url(struct uclient *cl, const char *url_str, const char *auth_str)
 {
 	const struct uclient_backend *backend = cl->backend;
 	struct uclient_url *url;
-	int host_len;
-	char *next, *host;
 
 	if (!backend->update_proxy_url)
 		return -1;
 
-	next = strstr(url_str, "://");
-	if (!next)
-		return -1;
-
-	host = next + 3;
-	uclient_split_host(host, &host_len);
-
-	url = __uclient_get_url(NULL, host, host_len, url_str, auth_str);
+	url = uclient_get_proxy_target(url_str, auth_str);
 	if (!url)
 		return -1;
 
@@ -304,30 +389,71 @@ int uclient_set_proxy_url(struct uclient *cl, const char *url_str, const char *a
 	return 0;
 }
 
-int uclient_set_url(struct uclient *cl, const char *url_str, const char *auth_str)
+/* Takes ownership of url, including on failure. */
+int __hidden uclient_apply_url(struct uclient *cl, struct uclient_url *url,
+			       const char *absolute_url, uclient_proxy_selector *select_proxy,
+			       bool *proxy_changed)
 {
 	const struct uclient_backend *backend = cl->backend;
-	struct uclient_url *url;
+	struct uclient_url *endpoint = url, *target = NULL;
+	const char *prefix, *proxy_url;
 
-	url = uclient_get_url(url_str, auth_str);
 	if (!url)
 		return -1;
 
-	if (url->backend != cl->backend) {
-		free(url);
-		return -1;
+	if (url->backend != backend)
+		goto fail;
+
+	prefix = backend->prefix[url->prefix];
+	proxy_url = select_proxy ? select_proxy(prefix, url->host) : NULL;
+	if (proxy_url) {
+		endpoint = uclient_get_url(proxy_url, NULL);
+		if (!endpoint || endpoint->backend != backend)
+			goto fail;
+
+		if (absolute_url)
+			target = uclient_get_proxy_target(absolute_url, url->auth);
+		else
+			target = uclient_get_absolute_target(url);
+		if (!target)
+			goto fail;
 	}
 
-	free(cl->proxy_url);
-	cl->proxy_url = NULL;
-
-	free(cl->url);
-	cl->url = url;
+	if (proxy_changed)
+		*proxy_changed = (!!cl->proxy_url != !!target) ||
+				 (target && !uclient_url_same_origin(cl->url, endpoint));
 
 	if (backend->update_url)
 		backend->update_url(cl);
 
+	free(cl->proxy_url);
+	free(cl->url);
+	cl->proxy_url = target;
+	cl->url = endpoint;
+
+	if (endpoint != url)
+		free(url);
+
 	return 0;
+
+fail:
+	if (endpoint != url)
+		free(endpoint);
+	free(url);
+	return -1;
+}
+
+int uclient_set_url_with_proxy(struct uclient *cl, const char *url_str, const char *auth_str,
+			       uclient_proxy_selector *select_proxy)
+{
+	struct uclient_url *url = uclient_get_url(url_str, auth_str);
+
+	return uclient_apply_url(cl, url, url_str, select_proxy, NULL);
+}
+
+int uclient_set_url(struct uclient *cl, const char *url_str, const char *auth_str)
+{
+	return uclient_set_url_with_proxy(cl, url_str, auth_str, NULL);
 }
 
 int uclient_set_timeout(struct uclient *cl, int msecs)
@@ -498,6 +624,8 @@ const char * uclient_strerror(unsigned err)
 		return "ssl cn mismatch";
 	case UCLIENT_ERROR_MISSING_SSL_CONTEXT:
 		return "missing ssl context";
+	case UCLIENT_ERROR_PROXY:
+		return "proxy CONNECT failed";
 	default:
 		return "invalid error code";
 	}

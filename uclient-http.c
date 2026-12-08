@@ -20,6 +20,7 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -33,6 +34,10 @@
 #include "uclient.h"
 #include "uclient-utils.h"
 #include "uclient-backend.h"
+
+#define HTTP_BASIC_AUTH_MAX_LEN 512
+#define HTTP_CONNECT_HEADER_MAX_LEN 65536
+#define HTTP_HEADER_END 0x0d0a0d0aU
 
 enum auth_type {
 	AUTH_TYPE_UNKNOWN,
@@ -84,16 +89,39 @@ static const char * const request_types[__REQ_MAX] = {
 	[REQ_UNLOCK] = "UNLOCK",
 };
 
+struct uclient_http;
+
+struct uclient_http_tls {
+	struct ustream_ssl ssl;
+	struct uclient_http *http;
+	struct uloop_timeout write_timeout;
+	void (*notify_fd)(struct uloop_fd *fd, unsigned int events);
+};
+
+struct uclient_tunnel {
+	struct uclient_http_tls tls;
+	struct ustream_fd relay;
+	struct ustream *proxy;
+	struct uclient_url *url;
+	int fd;
+	uint32_t header_tail;
+	unsigned int header_len;
+	char status[13];
+	bool requested;
+	bool connected;
+};
+
 struct uclient_http {
 	struct uclient uc;
 
 	const struct ustream_ssl_ops *ssl_ops;
 	struct ustream_ssl_ctx *ssl_ctx;
 	struct ustream *us;
+	struct uclient_tunnel *tunnel;
 
 	union {
 		struct ustream_fd ufd;
-		struct ustream_ssl ussl;
+		struct uclient_http_tls tls;
 	};
 
 	struct uloop_timeout disconnect_t;
@@ -114,6 +142,7 @@ struct uclient_http {
 
 	long read_chunked;
 	long content_length;
+	uint64_t range_offset;
 
 	int usock_flags;
 
@@ -166,15 +195,31 @@ static int uclient_do_connect(struct uclient_http *uh, const char *port)
 
 static void uclient_http_disconnect(struct uclient_http *uh)
 {
+	struct uclient_tunnel *tunnel = uh->tunnel;
+
 	uloop_timeout_cancel(&uh->disconnect_t);
 	uloop_timeout_cancel(&uh->process_headers_t);
+	if (tunnel) {
+		uloop_timeout_cancel(&tunnel->tls.write_timeout);
+		ustream_free(&tunnel->tls.ssl.stream);
+		if (tunnel->connected)
+			ustream_free(&tunnel->relay.stream);
+		close(tunnel->fd);
+		close(tunnel->relay.fd.fd);
+		uh->us = tunnel->proxy;
+		free(tunnel->url);
+		free(tunnel);
+		uh->tunnel = NULL;
+	}
 	if (!uh->us)
 		return;
 
-	if (uh->ssl)
-		ustream_free(&uh->ussl.stream);
-	else
+	if (uh->ssl) {
+		uloop_timeout_cancel(&uh->tls.write_timeout);
+		ustream_free(&uh->tls.ssl.stream);
+	} else {
 		ustream_free(&uh->ufd.stream);
+	}
 	if(uh->fd >= 0)
 		close(uh->fd);
 	uh->fd = -1;
@@ -244,6 +289,15 @@ static void uclient_notify_eof(struct uclient_http *uh)
 		uclient_http_request_disconnect(&uh->uc);
 }
 
+/* The origin URL also supplies the request target when a proxy is configured. */
+static struct uclient_url *uclient_http_request_url(struct uclient_http *uh)
+{
+	if (uh->tunnel)
+		return uh->tunnel->url;
+
+	return uh->uc.proxy_url ? uh->uc.proxy_url : uh->uc.url;
+}
+
 static void uclient_http_reset_state(struct uclient_http *uh)
 {
 	uh->seq++;
@@ -255,7 +309,7 @@ static void uclient_http_reset_state(struct uclient_http *uh)
 	uh->connection_close = false;
 	uh->state = HTTP_STATE_INIT;
 
-	if (uh->auth_type == AUTH_TYPE_UNKNOWN && !uh->uc.url->auth)
+	if (uh->auth_type == AUTH_TYPE_UNKNOWN && !uclient_http_request_url(uh)->auth)
 		uh->auth_type = AUTH_TYPE_NONE;
 }
 
@@ -350,32 +404,21 @@ static bool uclient_request_supports_body(enum request_type req_type)
 	}
 }
 
-/*
- * The URL that is actually put on the wire: when a proxy is configured the
- * request line and Host header use the proxy target (uc.proxy_url), so the
- * credentials and the digest URI must be taken from the same URL.
- */
-static struct uclient_url *uclient_http_request_url(struct uclient_http *uh)
-{
-	return uh->uc.proxy_url ? uh->uc.proxy_url : uh->uc.url;
-}
-
 static int
-uclient_http_add_auth_basic(struct uclient_http *uh)
+uclient_http_add_auth_basic(struct ustream *us, const char *name, const char *auth)
 {
-	struct uclient_url *url = uclient_http_request_url(uh);
-	int auth_len = strlen(url->auth);
+	size_t auth_len = strlen(auth);
 	char *auth_buf;
 
-	if (auth_len > 512)
+	if (auth_len > HTTP_BASIC_AUTH_MAX_LEN)
 		return -EINVAL;
 
 	auth_buf = alloca(base64_len(auth_len) + 1);
 	if (!auth_buf)
 		return -ENOMEM;
 
-	base64_encode(url->auth, auth_len, auth_buf);
-	ustream_printf(uh->us, "Authorization: Basic %s\r\n", auth_buf);
+	base64_encode(auth, auth_len, auth_buf);
+	ustream_printf(us, "%s: Basic %s\r\n", name, auth_buf);
 
 	return 0;
 }
@@ -662,7 +705,9 @@ fail:
 static int
 uclient_http_add_auth_header(struct uclient_http *uh)
 {
-	if (!uclient_http_request_url(uh)->auth)
+	const char *auth = uclient_http_request_url(uh)->auth;
+
+	if (!auth)
 		return 0;
 
 	switch (uh->auth_type) {
@@ -670,7 +715,7 @@ uclient_http_add_auth_header(struct uclient_http *uh)
 	case AUTH_TYPE_NONE:
 		break;
 	case AUTH_TYPE_BASIC:
-		return uclient_http_add_auth_basic(uh);
+		return uclient_http_add_auth_basic(uh->us, "Authorization", auth);
 	case AUTH_TYPE_DIGEST:
 		return uclient_http_add_auth_digest(uh);
 	}
@@ -678,10 +723,47 @@ uclient_http_add_auth_header(struct uclient_http *uh)
 	return 0;
 }
 
+static int uclient_http_request_tunnel(struct uclient_http *uh)
+{
+	struct uclient_tunnel *tunnel = uh->tunnel;
+	struct uclient_url *url = tunnel->url;
+	struct ustream *proxy = tunnel->proxy;
+	const char *port = url->port ? url->port : "443";
+	const char *auth = uh->uc.url->auth;
+	const char *auth_header = NULL;
+	bool ipv6 = strchr(url->host, ':');
+	struct blob_attr *cur;
+	size_t rem;
+	int err;
+
+	blobmsg_for_each_attr(cur, uh->headers.head, rem) {
+		if (!strcasecmp(blobmsg_name(cur), "Proxy-Authorization"))
+			auth_header = blobmsg_data(cur);
+	}
+	if (!auth_header && auth && strlen(auth) > HTTP_BASIC_AUTH_MAX_LEN)
+		return -EINVAL;
+
+	ustream_printf(proxy, "CONNECT %s%s%s:%s HTTP/1.1\r\nHost: %s%s%s:%s\r\n",
+		       ipv6 ? "[" : "", url->host, ipv6 ? "]" : "", port,
+		       ipv6 ? "[" : "", url->host, ipv6 ? "]" : "", port);
+	if (auth_header) {
+		ustream_printf(proxy, "Proxy-Authorization: %s\r\n", auth_header);
+	} else if (auth) {
+		err = uclient_http_add_auth_basic(proxy, "Proxy-Authorization", auth);
+		if (err)
+			return err;
+	}
+	ustream_printf(proxy, "\r\n");
+	tunnel->requested = true;
+
+	return 0;
+}
+
 static int
 uclient_http_send_headers(struct uclient_http *uh)
 {
-	struct uclient_url *url = uh->uc.url;
+	struct uclient_url *url = uclient_http_request_url(uh);
+	const char *proxy_auth = uh->uc.proxy_url && !uh->tunnel ? uh->uc.url->auth : NULL;
 	struct blob_attr *cur;
 	enum request_type req_type = uh->req_type;
 	bool literal_ipv6;
@@ -691,8 +773,14 @@ uclient_http_send_headers(struct uclient_http *uh)
 	if (uh->state >= HTTP_STATE_HEADERS_SENT)
 		return 0;
 
-	if (uh->uc.proxy_url)
-		url = uh->uc.proxy_url;
+	if (uh->tunnel && !uh->tunnel->requested) {
+		err = uclient_http_request_tunnel(uh);
+		if (err)
+			return err;
+	}
+
+	if (proxy_auth && strlen(proxy_auth) > HTTP_BASIC_AUTH_MAX_LEN)
+		return -EINVAL;
 
 	literal_ipv6 = strchr(url->host, ':');
 
@@ -706,8 +794,25 @@ uclient_http_send_headers(struct uclient_http *uh)
 		url->port ? ":" : "",
 		url->port ? url->port : "");
 
-	blobmsg_for_each_attr(cur, uh->headers.head, rem)
-		ustream_printf(uh->us, "%s: %s\r\n", blobmsg_name(cur), (char *) blobmsg_data(cur));
+	blobmsg_for_each_attr(cur, uh->headers.head, rem) {
+		const char *name = blobmsg_name(cur);
+
+		if (!strcasecmp(name, "Proxy-Authorization")) {
+			if (!uh->uc.proxy_url || uh->tunnel)
+				continue;
+			proxy_auth = NULL;
+		}
+		ustream_printf(uh->us, "%s: %s\r\n", name, (char *) blobmsg_data(cur));
+	}
+
+	if (proxy_auth) {
+		err = uclient_http_add_auth_basic(uh->us, "Proxy-Authorization", proxy_auth);
+		if (err)
+			return err;
+	}
+
+	if (uh->range_offset)
+		ustream_printf(uh->us, "Range: bytes=%"PRIu64"-\r\n", uh->range_offset);
 
 	if (uclient_request_supports_body(uh->req_type))
 		ustream_printf(uh->us, "Transfer-Encoding: chunked\r\n");
@@ -733,9 +838,12 @@ static void uclient_http_process_headers_cb(struct uloop_timeout *timeout)
 
 	if (auth_type == AUTH_TYPE_UNKNOWN && uh->uc.status_code == 401 &&
 	    !uclient_request_supports_body(uh->req_type)) {
-		uclient_http_connect(&uh->uc);
-		uclient_http_send_headers(uh);
-		uh->state = HTTP_STATE_REQUEST_DONE;
+		int err = uclient_http_connect(&uh->uc);
+
+		if (!err && uclient_request(&uh->uc))
+			err = UCLIENT_ERROR_CONNECT;
+		if (err)
+			uclient_backend_set_error(&uh->uc, err);
 		return;
 	}
 
@@ -898,29 +1006,189 @@ static void __uclient_notify_write(struct uclient_http *uh)
 		uc->cb->data_sent(uc);
 }
 
+static void uclient_tunnel_forward(struct uclient_http *uh, struct ustream *from,
+				   struct ustream *to)
+{
+	char *data;
+	int len, written;
+
+	if (uh->state == HTTP_STATE_ERROR)
+		return;
+
+	while (!ustream_pending_data(to, true) && (data = ustream_get_read_buf(from, &len))) {
+		written = ustream_write(to, data, len, false);
+		if (written <= 0) {
+			uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+			return;
+		}
+		ustream_consume(from, written);
+	}
+
+	ustream_set_read_blocked(from, ustream_pending_data(to, true) > 0);
+}
+
+static void uclient_tunnel_forward_read(struct uclient_http *uh)
+{
+	struct uclient_tunnel *tunnel = uh->tunnel;
+	struct ustream *relay = &tunnel->relay.stream;
+
+	uclient_tunnel_forward(uh, tunnel->proxy, relay);
+	if (tunnel->proxy->eof && !ustream_pending_data(tunnel->proxy, false) &&
+	    !ustream_pending_data(relay, true))
+		shutdown(tunnel->relay.fd.fd, SHUT_WR);
+}
+
+static void uclient_tunnel_relay_read(struct ustream *us, int bytes)
+{
+	struct uclient_tunnel *tunnel = container_of(us, struct uclient_tunnel, relay.stream);
+
+	uclient_tunnel_forward(tunnel->tls.http, us, tunnel->proxy);
+}
+
+static void uclient_tunnel_relay_write(struct ustream *us, int bytes)
+{
+	struct uclient_tunnel *tunnel = container_of(us, struct uclient_tunnel, relay.stream);
+
+	uclient_tunnel_forward_read(tunnel->tls.http);
+}
+
+static void uclient_tunnel_relay_state(struct ustream *us)
+{
+	struct uclient_tunnel *tunnel = container_of(us, struct uclient_tunnel, relay.stream);
+
+	if (us->write_error)
+		uclient_http_error(tunnel->tls.http, UCLIENT_ERROR_CONNECT);
+}
+
+static int uclient_tunnel_status(struct uclient_tunnel *tunnel)
+{
+	const char *status = tunnel->status;
+
+	if (tunnel->header_len < sizeof(tunnel->status) || strncmp(status, "HTTP/1.", 7) ||
+	    (status[7] != '0' && status[7] != '1') || status[8] != ' ' ||
+	    status[9] < '1' || status[9] > '5' || !isdigit((unsigned char)status[10]) ||
+	    !isdigit((unsigned char)status[11]) || (status[12] != ' ' && status[12] != '\r'))
+		return -1;
+
+	return (status[9] - '0') * 100 + (status[10] - '0') * 10 + status[11] - '0';
+}
+
+static void uclient_tunnel_read(struct uclient_http *uh, struct ustream *proxy)
+{
+	struct uclient_tunnel *tunnel = uh->tunnel;
+	char *data;
+	int len, i, status;
+
+	if (uh->state == HTTP_STATE_ERROR)
+		return;
+
+	if (!tunnel->requested) {
+		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+		return;
+	}
+
+	while (!tunnel->connected && (data = ustream_get_read_buf(proxy, &len))) {
+		for (i = 0; i < len; i++) {
+			unsigned char c = data[i];
+
+			if (tunnel->header_len < sizeof(tunnel->status))
+				tunnel->status[tunnel->header_len] = c;
+			if (++tunnel->header_len > HTTP_CONNECT_HEADER_MAX_LEN) {
+				uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+				return;
+			}
+			tunnel->header_tail = (tunnel->header_tail << 8) | c;
+			if (tunnel->header_tail == HTTP_HEADER_END) {
+				i++;
+				break;
+			}
+		}
+		ustream_consume(proxy, i);
+		if (tunnel->header_tail != HTTP_HEADER_END)
+			continue;
+
+		status = uclient_tunnel_status(tunnel);
+		tunnel->header_tail = 0;
+		tunnel->header_len = 0;
+		if (status >= 100 && status < 200 && status != 101)
+			continue;
+		if (status < 200 || status >= 300) {
+			uh->uc.status_code = status;
+			uclient_http_error(uh, status < 0 ? UCLIENT_ERROR_CONNECT :
+							  UCLIENT_ERROR_PROXY);
+			return;
+		}
+
+		/* The relay keeps origin TLS traffic off the proxy until CONNECT succeeds. */
+		tunnel->connected = true;
+		tunnel->relay.stream.notify_read = uclient_tunnel_relay_read;
+		tunnel->relay.stream.notify_write = uclient_tunnel_relay_write;
+		tunnel->relay.stream.notify_state = uclient_tunnel_relay_state;
+		ustream_fd_init(&tunnel->relay, tunnel->relay.fd.fd);
+	}
+
+	if (tunnel->connected)
+		uclient_tunnel_forward_read(uh);
+}
+
+static void uclient_http_notify_read(struct uclient_http *uh, struct ustream *us)
+{
+	if (uh->tunnel && us == uh->tunnel->proxy)
+		uclient_tunnel_read(uh, us);
+	else
+		__uclient_notify_read(uh);
+}
+
+static void uclient_http_notify_write(struct uclient_http *uh, struct ustream *us)
+{
+	if (uh->tunnel && us == uh->tunnel->proxy) {
+		if (uh->tunnel->connected)
+			uclient_tunnel_forward(uh, &uh->tunnel->relay.stream, us);
+	} else {
+		__uclient_notify_write(uh);
+	}
+}
+
+static void uclient_http_notify_state(struct uclient_http *uh, struct ustream *us)
+{
+	if (uh->state == HTTP_STATE_ERROR)
+		return;
+
+	if (us->write_error) {
+		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+		return;
+	}
+
+	if (!uh->tunnel || us != uh->tunnel->proxy) {
+		uclient_notify_eof(uh);
+		return;
+	}
+
+	if (uh->tunnel->connected)
+		uclient_tunnel_forward_read(uh);
+	else if (us->eof)
+		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+}
+
 static void uclient_notify_read(struct ustream *us, int bytes)
 {
 	struct uclient_http *uh = container_of(us, struct uclient_http, ufd.stream);
 
-	__uclient_notify_read(uh);
+	uclient_http_notify_read(uh, us);
 }
 
 static void uclient_notify_write(struct ustream *us, int bytes)
 {
 	struct uclient_http *uh = container_of(us, struct uclient_http, ufd.stream);
 
-	__uclient_notify_write(uh);
+	uclient_http_notify_write(uh, us);
 }
 
 static void uclient_notify_state(struct ustream *us)
 {
 	struct uclient_http *uh = container_of(us, struct uclient_http, ufd.stream);
 
-	if (uh->ufd.stream.write_error) {
-		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
-		return;
-	}
-	uclient_notify_eof(uh);
+	uclient_http_notify_state(uh, us);
 }
 
 static int uclient_setup_http(struct uclient_http *uh)
@@ -948,28 +1216,28 @@ static int uclient_setup_http(struct uclient_http *uh)
 
 static void uclient_ssl_notify_read(struct ustream *us, int bytes)
 {
-	struct uclient_http *uh = container_of(us, struct uclient_http, ussl.stream);
+	struct uclient_http_tls *tls = container_of(us, struct uclient_http_tls, ssl.stream);
 
-	__uclient_notify_read(uh);
+	uclient_http_notify_read(tls->http, us);
 }
 
 static void uclient_ssl_notify_write(struct ustream *us, int bytes)
 {
-	struct uclient_http *uh = container_of(us, struct uclient_http, ussl.stream);
+	struct uclient_http_tls *tls = container_of(us, struct uclient_http_tls, ssl.stream);
 
-	__uclient_notify_write(uh);
+	uclient_http_notify_write(tls->http, us);
 }
 
 static void uclient_ssl_notify_state(struct ustream *us)
 {
-	struct uclient_http *uh = container_of(us, struct uclient_http, ussl.stream);
+	struct uclient_http_tls *tls = container_of(us, struct uclient_http_tls, ssl.stream);
 
-	uclient_notify_eof(uh);
+	uclient_http_notify_state(tls->http, us);
 }
 
 static void uclient_ssl_notify_error(struct ustream_ssl *ssl, int error, const char *str)
 {
-	struct uclient_http *uh = container_of(ssl, struct uclient_http, ussl);
+	struct uclient_http *uh = container_of(ssl, struct uclient_http_tls, ssl)->http;
 	struct uclient *uc = &uh->uc;
 
 	if (uc->cb->log_msg)
@@ -979,7 +1247,7 @@ static void uclient_ssl_notify_error(struct ustream_ssl *ssl, int error, const c
 
 static void uclient_ssl_notify_verify_error(struct ustream_ssl *ssl, int error, const char *str)
 {
-	struct uclient_http *uh = container_of(ssl, struct uclient_http, ussl);
+	struct uclient_http *uh = container_of(ssl, struct uclient_http_tls, ssl)->http;
 	struct uclient *uc = &uh->uc;
 
 	if (!uh->ssl_require_validation)
@@ -987,29 +1255,50 @@ static void uclient_ssl_notify_verify_error(struct ustream_ssl *ssl, int error, 
 
 	if (uc->cb->log_msg)
 		uc->cb->log_msg(uc, UCLIENT_LOG_SSL_VERIFY_ERROR, str);
+	ssl->stream.eof = true;
+	ssl->stream.write_error = true;
 	uclient_http_error(uh, UCLIENT_ERROR_SSL_INVALID_CERT);
 }
 
 static void uclient_ssl_notify_connected(struct ustream_ssl *ssl)
 {
-	struct uclient_http *uh = container_of(ssl, struct uclient_http, ussl);
+	struct uclient_http *uh = container_of(ssl, struct uclient_http_tls, ssl)->http;
 
 	if (!uh->ssl_require_validation)
 		return;
 
-	if (!uh->ussl.valid_cn)
+	if (!ssl->valid_cn) {
+		ssl->stream.write_error = true;
 		uclient_http_error(uh, UCLIENT_ERROR_SSL_CN_MISMATCH);
+	}
+}
+
+static int uclient_init_tls(struct uclient_http *uh, struct uclient_http_tls *tls,
+			    int fd, const char *host)
+{
+	struct ustream_ssl *ssl = &tls->ssl;
+	struct ustream *us = &ssl->stream;
+
+	memset(tls, 0, sizeof(*tls));
+	tls->http = uh;
+	us->string_data = true;
+	us->notify_state = uclient_ssl_notify_state;
+	us->notify_read = uclient_ssl_notify_read;
+	us->notify_write = uclient_ssl_notify_write;
+	ssl->notify_error = uclient_ssl_notify_error;
+	ssl->notify_verify_error = uclient_ssl_notify_verify_error;
+	ssl->notify_connected = uclient_ssl_notify_connected;
+	ssl->server_name = host;
+	if (uh->ssl_ops->init_fd(ssl, fd, uh->ssl_ctx, false))
+		return UCLIENT_ERROR_CONNECT;
+	uh->ssl_ops->set_peer_cn(ssl, host);
+
+	return 0;
 }
 
 static int uclient_setup_https(struct uclient_http *uh)
 {
-	struct ustream *us = &uh->ussl.stream;
 	int ret;
-
-	memset(&uh->ussl, 0, sizeof(uh->ussl));
-	uh->ufd.fd.fd = -1;
-	uh->ssl = true;
-	uh->us = us;
 
 	if (!uh->ssl_ctx)
 		return UCLIENT_ERROR_MISSING_SSL_CONTEXT;
@@ -1018,27 +1307,120 @@ static int uclient_setup_https(struct uclient_http *uh)
 	if (ret)
 		return UCLIENT_ERROR_CONNECT;
 
-	us->string_data = true;
-	us->notify_state = uclient_ssl_notify_state;
-	us->notify_read = uclient_ssl_notify_read;
-	us->notify_write = uclient_ssl_notify_write;
-	uh->ussl.notify_error = uclient_ssl_notify_error;
-	uh->ussl.notify_verify_error = uclient_ssl_notify_verify_error;
-	uh->ussl.notify_connected = uclient_ssl_notify_connected;
-	uh->ussl.server_name = uh->uc.url->host;
-	uh->ssl_ops->init_fd(&uh->ussl, uh->fd, uh->ssl_ctx, false);
-	uh->ssl_ops->set_peer_cn(&uh->ussl, uh->uc.url->host);
+	uh->us = &uh->tls.ssl.stream;
+	return uclient_init_tls(uh, &uh->tls, uh->fd, uh->uc.url->host);
+}
 
-	return 0;
+static void uclient_tls_write_cb(struct uloop_timeout *timeout)
+{
+	struct uclient_http_tls *tls;
+
+	tls = container_of(timeout, struct uclient_http_tls, write_timeout);
+	if (tls->ssl.connected)
+		ustream_write_pending(&tls->ssl.stream);
+}
+
+static void uclient_tls_fd_cb(struct uloop_fd *fd, unsigned int events)
+{
+	struct uclient_http_tls *tls = container_of(fd, struct uclient_http_tls, ssl.fd);
+
+	/* Older TLS backends flush buffered writes only at the end of the handshake. */
+	if (ustream_pending_data(&tls->ssl.stream, true))
+		uloop_timeout_set(&tls->write_timeout, 0);
+	tls->notify_fd(fd, events);
+}
+
+static void uclient_tunnel_watch_tls_writes(struct uclient_http_tls *tls)
+{
+	tls->write_timeout.cb = uclient_tls_write_cb;
+	tls->notify_fd = tls->ssl.fd.cb;
+	tls->ssl.fd.cb = uclient_tls_fd_cb;
+}
+
+static bool uclient_needs_tunnel(struct uclient_url *url)
+{
+	if (!url)
+		return false;
+	if (url->backend)
+		return url->prefix == PREFIX_HTTPS;
+
+	return !strncmp(url->location, "https://", strlen("https://"));
+}
+
+static int uclient_setup_tunnel(struct uclient_http *uh)
+{
+	struct uclient_url *target = uh->uc.proxy_url;
+	struct uclient_tunnel *tunnel;
+	struct uclient_url *url;
+	unsigned long port;
+	char *fragment;
+	int fds[2], ret;
+
+	if (target->backend)
+		url = uclient_get_url_location(target, "", true);
+	else
+		url = uclient_get_url(target->location, target->auth);
+	if (!url)
+		return -EINVAL;
+
+	ret = -EINVAL;
+	if (strpbrk(url->host, " \t\r\n\v\f@[]"))
+		goto free_url;
+	if (url->port) {
+		port = strtoul(url->port, NULL, 10);
+		if (!port || port > 65535 || url->port[strspn(url->port, "0123456789")])
+			goto free_url;
+	}
+	fragment = strchr((char *)url->location, '#');
+	if (fragment)
+		*fragment = 0;
+
+	ret = -ENOMEM;
+	tunnel = calloc(1, sizeof(*tunnel));
+	if (!tunnel)
+		goto free_url;
+
+	ret = UCLIENT_ERROR_CONNECT;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds))
+		goto free_tunnel;
+	if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0 ||
+	    fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		goto free_tunnel;
+	}
+
+	tunnel->url = url;
+	tunnel->proxy = uh->us;
+	tunnel->fd = fds[0];
+	tunnel->relay.fd.fd = fds[1];
+	uh->tunnel = tunnel;
+	uh->us = &tunnel->tls.ssl.stream;
+
+	ret = uclient_init_tls(uh, &tunnel->tls, tunnel->fd, url->host);
+	if (!ret) {
+		uclient_tunnel_watch_tls_writes(&tunnel->tls);
+		if (uh->ssl)
+			uclient_tunnel_watch_tls_writes(&uh->tls);
+	}
+	return ret;
+
+free_tunnel:
+	free(tunnel);
+free_url:
+	free(url);
+	return ret;
 }
 
 static int uclient_http_connect(struct uclient *cl)
 {
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
 	bool ssl = cl->url->prefix == PREFIX_HTTPS;
+	bool tunnel = uclient_needs_tunnel(cl->proxy_url);
 	int ret;
 
-	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl)
+	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl ||
+	    uh->tunnel || tunnel || (uh->us && uh->us->eof))
 		uclient_http_disconnect(uh);
 
 	uclient_http_init_request(uh);
@@ -1046,12 +1428,20 @@ static int uclient_http_connect(struct uclient *cl)
 	if (uh->us)
 		return 0;
 
+	if (tunnel && !uh->ssl_ctx)
+		return UCLIENT_ERROR_MISSING_SSL_CONTEXT;
+
 	uh->ssl = ssl;
 
 	if (uh->ssl)
 		ret = uclient_setup_https(uh);
 	else
 		ret = uclient_setup_http(uh);
+
+	if (!ret && tunnel)
+		ret = uclient_setup_tunnel(uh);
+	if (ret)
+		uclient_http_disconnect(uh);
 
 	return ret;
 }
@@ -1124,6 +1514,7 @@ uclient_http_reset_headers(struct uclient *cl)
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
 
 	blob_buf_init(&uh->headers, 0);
+	uh->range_offset = 0;
 
 	return 0;
 }
@@ -1140,6 +1531,18 @@ uclient_http_set_header(struct uclient *cl, const char *name, const char *value)
 		return -1;
 
 	blobmsg_add_string(&uh->headers, name, value);
+	return 0;
+}
+
+int
+uclient_http_set_range_offset(struct uclient *cl, uint64_t offset)
+{
+	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
+
+	if (cl->backend != &uclient_backend_http || uh->state > HTTP_STATE_INIT)
+		return -1;
+
+	uh->range_offset = offset;
 	return 0;
 }
 
@@ -1274,15 +1677,49 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 	return len;
 }
 
-int uclient_http_redirect(struct uclient *cl)
+static int uclient_http_filter_redirect_headers(struct uclient_http *uh, bool same_origin,
+					       bool proxy_changed)
+{
+	struct blob_buf headers = {};
+	struct blob_attr *cur;
+	size_t rem;
+	int ret;
+
+	ret = blob_buf_init(&headers, 0);
+	if (ret)
+		goto out;
+
+	blobmsg_for_each_attr(cur, uh->headers.head, rem) {
+		const char *name = blobmsg_name(cur);
+
+		if (!same_origin && (!strcasecmp(name, "Authorization") ||
+				     !strcasecmp(name, "Cookie") || !strcasecmp(name, "Host")))
+			continue;
+		if (proxy_changed && !strcasecmp(name, "Proxy-Authorization"))
+			continue;
+
+		ret = blobmsg_add_blob(&headers, cur);
+		if (ret)
+			break;
+	}
+
+out:
+	blob_buf_free(&uh->headers);
+	uh->headers = headers;
+	return ret;
+}
+
+int uclient_http_redirect_with_proxy(struct uclient *cl, uclient_proxy_selector *select_proxy)
 {
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
 	struct blobmsg_policy location = {
 		.name = "location",
 		.type = BLOBMSG_TYPE_STRING,
 	};
-	struct uclient_url *url = cl->proxy_url ? cl->proxy_url : cl->url;
+	struct uclient_url *url = uclient_http_request_url(uh), *next;
+	struct uclient_url *base = NULL;
 	struct blob_attr *tb;
+	bool same_origin, proxy_changed = false;
 
 	if (cl->backend != &uclient_backend_http)
 		return false;
@@ -1294,22 +1731,46 @@ int uclient_http_redirect(struct uclient *cl)
 	if (!tb)
 		return false;
 
-	url = uclient_get_url_location(url, blobmsg_data(tb));
-	if (!url)
-		return false;
+	if (cl->proxy_url && !url->backend) {
+		base = uclient_get_url(url->location, url->auth);
+		if (!base && select_proxy)
+			return -1;
+		if (base)
+			url = base;
+	}
+	next = uclient_get_url_location(url, blobmsg_data(tb), select_proxy || uh->tunnel);
+	same_origin = next && uclient_url_same_origin(url, next);
+	free(base);
+	if (!next)
+		return select_proxy ? -1 : false;
 
 	/* RFC 9110 §15.4.4: a 303 response is retrieved with GET (a HEAD stays HEAD) */
 	if (cl->status_code == 303 && uh->req_type != REQ_HEAD)
 		uh->req_type = REQ_GET;
 
-	if (cl->proxy_url) {
-		free(cl->proxy_url);
-		cl->proxy_url = url;
+	if (select_proxy) {
+		if (uclient_apply_url(cl, next, NULL, select_proxy, &proxy_changed))
+			return -1;
+	} else {
+		struct uclient_url **target = cl->proxy_url ? &cl->proxy_url : &cl->url;
+
+		if (cl->proxy_url && next->backend) {
+			struct uclient_url *absolute = uclient_get_absolute_target(next);
+
+			free(next);
+			if (!absolute)
+				return -1;
+			next = absolute;
+		}
+		if (!same_origin)
+			uclient_http_free_url_state(cl);
+		free(*target);
+		*target = next;
 	}
-	else {
-		free(cl->url);
-		cl->url = url;
-	}
+
+	if ((!same_origin || proxy_changed) &&
+	    uclient_http_filter_redirect_headers(uh, same_origin, proxy_changed))
+		return -1;
 
 	if (uclient_http_connect(cl))
 		return -1;
@@ -1318,6 +1779,11 @@ int uclient_http_redirect(struct uclient *cl)
 		return -1;
 
 	return true;
+}
+
+int uclient_http_redirect(struct uclient *cl)
+{
+	return uclient_http_redirect_with_proxy(cl, NULL);
 }
 
 int uclient_http_set_ssl_ctx(struct uclient *cl, const struct ustream_ssl_ops *ops,

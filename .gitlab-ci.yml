@@ -10,6 +10,8 @@ include:
   extends: .openwrt-native-build
 
   before_script:
+    - sudo apt-get update
+    - sudo apt-get install -y openssl socat
     - git clone https://git.openwrt.org/project/ustream-ssl.git
     - |
       cd ustream-ssl &&

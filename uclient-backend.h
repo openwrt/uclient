@@ -41,7 +41,13 @@ void uclient_backend_set_error(struct uclient *cl, int code);
 void uclient_backend_set_eof(struct uclient *cl);
 void uclient_backend_reset_state(struct uclient *cl);
 struct uclient_url *uclient_get_url(const char *url_str, const char *auth_str);
-struct uclient_url *uclient_get_url_location(struct uclient_url *url, const char *location);
+struct uclient_url *uclient_get_url_location(struct uclient_url *url, const char *location,
+					     bool resolve_relative);
+struct uclient_url *uclient_get_absolute_target(const struct uclient_url *url);
+bool uclient_url_same_origin(const struct uclient_url *a, const struct uclient_url *b);
+int uclient_apply_url(struct uclient *cl, struct uclient_url *url, const char *absolute_url,
+		      uclient_proxy_selector *select_proxy, bool *proxy_changed);
+
 static inline void uclient_backend_read_notify(struct uclient *cl)
 {
 	uloop_timeout_set(&cl->read_notify, 1);

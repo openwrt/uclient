@@ -17,6 +17,7 @@
  */
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -76,8 +77,9 @@ static LIST_HEAD(headers);
 static struct progress pmt;
 static struct uloop_timeout pmt_timer;
 
-static int init_request(struct uclient *cl);
+static int init_request(struct uclient *cl, bool retry);
 static void request_done(struct uclient *cl);
+static int set_request_url(struct uclient **cl, const char *url);
 
 static void pmt_update(struct uloop_timeout *t)
 {
@@ -85,25 +87,109 @@ static void pmt_update(struct uloop_timeout *t)
 	uloop_timeout_set(t, 1000);
 }
 
-static const char *
-get_proxy_url(char *url)
+static const char *getenv_nonempty(const char *name)
 {
-	char prefix[16];
-	char *sep;
+	const char *value = getenv(name);
+
+	return value && *value ? value : NULL;
+}
+
+static size_t parse_ip(const char *value, size_t len, struct in6_addr *addr)
+{
+	char buf[INET6_ADDRSTRLEN];
+
+	if (len >= 2 && value[0] == '[' && value[len - 1] == ']') {
+		value++;
+		len -= 2;
+	}
+	if (len >= sizeof(buf))
+		return 0;
+
+	memcpy(buf, value, len);
+	buf[len] = '\0';
+	if (inet_pton(AF_INET, buf, addr) == 1)
+		return sizeof(struct in_addr);
+	if (inet_pton(AF_INET6, buf, addr) == 1)
+		return sizeof(struct in6_addr);
+	return 0;
+}
+
+static bool proxy_bypassed(const char *host)
+{
+	static const char whitespace[] = " \t\r\n\v\f";
+	const char *list, *entry, *end;
+	struct in6_addr host_addr;
+	size_t host_len, host_ip_len;
+
+	list = getenv_nonempty("no_proxy");
+	if (!list)
+		list = getenv_nonempty("NO_PROXY");
+	if (!list)
+		return false;
+
+	list += strspn(list, whitespace);
+	if (*list == '*' && !list[1 + strspn(list + 1, whitespace)])
+		return true;
+
+	host_len = strlen(host);
+	host_ip_len = parse_ip(host, host_len, &host_addr);
+	while (*list) {
+		struct in6_addr entry_addr;
+		size_t len, ip_len;
+
+		entry = list;
+		list += strcspn(list, ",");
+		end = list;
+		if (*list)
+			list++;
+		while (entry < end && isspace((unsigned char)*entry))
+			entry++;
+		while (end > entry && isspace((unsigned char)end[-1]))
+			end--;
+		len = end - entry;
+		if (!len)
+			continue;
+
+		ip_len = parse_ip(entry, len, &entry_addr);
+		if (host_ip_len || ip_len) {
+			if (host_ip_len == ip_len && !memcmp(&host_addr, &entry_addr, ip_len))
+				return true;
+			continue;
+		}
+
+		if (*entry == '.') {
+			entry++;
+			len--;
+		}
+		if (len && len <= host_len &&
+		    (len == host_len || host[host_len - len - 1] == '.') &&
+		    !strncasecmp(host + host_len - len, entry, len))
+			return true;
+	}
+
+	return false;
+}
+
+static const char *
+get_proxy_url(const char *scheme_prefix, const char *host)
+{
+	const char *url;
 
 	if (!proxy)
 		return NULL;
 
-	sep = strchr(url, ':');
-	if (!sep)
-		return NULL;
+	if (!strcmp(scheme_prefix, "https://")) {
+		url = getenv_nonempty("https_proxy");
+		if (!url)
+			url = getenv_nonempty("HTTPS_PROXY");
+	} else {
+		url = getenv_nonempty("http_proxy");
+		/* CGI can populate HTTP_PROXY from a request header. */
+		if (!url && !getenv("REQUEST_METHOD"))
+			url = getenv_nonempty("HTTP_PROXY");
+	}
 
-	if (sep - url > 5)
-		return NULL;
-
-	memcpy(prefix, url, sep - url);
-	strcpy(prefix + (sep - url), "_proxy");
-	return getenv(prefix);
+	return url && !proxy_bypassed(host) ? url : NULL;
 }
 
 static int open_output_file(const char *path, uint64_t resume_offset)
@@ -194,17 +280,24 @@ static void header_done_cb(struct uclient *cl)
 	uint64_t resume_offset = 0, resume_end, resume_size;
 
 	if (redirects < 10) {
-		int ret = uclient_http_redirect(cl);
+		int ret = uclient_http_redirect_with_proxy(cl, get_proxy_url);
+
 		if (ret < 0) {
+			const struct uclient_url *url = cl->proxy_url ? cl->proxy_url : cl->url;
+
 			if (!quiet)
-				fprintf(stderr, "Failed to redirect to %s on %s\n", cl->url->location, cl->url->host);
+				fprintf(stderr, "Failed to follow redirect for %s on %s\n",
+					url->location, url->host);
 			error_ret = 8;
 			request_done(cl);
 			return;
 		}
 		if (ret > 0) {
+			const struct uclient_url *url = cl->proxy_url ? cl->proxy_url : cl->url;
+
 			if (!quiet)
-				fprintf(stderr, "Redirected to %s on %s\n", cl->url->location, cl->url->host);
+				fprintf(stderr, "Redirected to %s on %s\n",
+					url->location, url->host);
 
 			redirects++;
 			return;
@@ -214,7 +307,7 @@ static void header_done_cb(struct uclient *cl)
 	if (cl->status_code == 204 && cur_resume) {
 		/* Resume attempt failed, try normal download */
 		cur_resume = false;
-		if (init_request(cl)) {
+		if (init_request(cl, true)) {
 			error_ret = 4;
 			request_done(cl);
 		}
@@ -331,7 +424,6 @@ static void msg_connecting(struct uclient *cl)
 
 static void check_resume_offset(struct uclient *cl)
 {
-	char range_str[64];
 	struct stat st;
 	char *file;
 	int ret;
@@ -348,30 +440,14 @@ static void check_resume_offset(struct uclient *cl)
 	if (!st.st_size)
 		return;
 
-	snprintf(range_str, sizeof(range_str), "bytes=%"PRIu64"-", (uint64_t) st.st_size);
-	uclient_http_set_header(cl, "Range", range_str);
+	uclient_http_set_range_offset(cl, st.st_size);
 }
 
-static int init_request(struct uclient *cl)
+static int init_request_headers(struct uclient *cl)
 {
 	struct header *h;
-	char *content_type = "application/x-www-form-urlencoded";
+	const char *content_type = "application/x-www-form-urlencoded";
 	int rc;
-
-	out_offset = 0;
-	out_bytes = 0;
-	out_len = 0;
-	redirects = 0;
-	uclient_http_set_ssl_ctx(cl, ssl_ops, ssl_ctx, verify);
-
-	if (timeout)
-		cl->timeout_msecs = timeout * 1000;
-
-	rc = uclient_connect(cl);
-	if (rc)
-		return rc;
-
-	msg_connecting(cl);
 
 	rc = uclient_http_set_request_type(cl, method);
 	if (rc)
@@ -397,9 +473,46 @@ static int init_request(struct uclient *cl)
 	if (cur_resume)
 		check_resume_offset(cl);
 
-	if (opt_post) {
+	if (opt_post)
 		uclient_http_set_header(cl, "Content-Type", content_type);
+
+	return 0;
+}
+
+static int init_request(struct uclient *cl, bool retry)
+{
+	int rc;
+
+	out_offset = 0;
+	out_bytes = 0;
+	out_len = 0;
+	if (!retry) {
+		redirects = 0;
+		uclient_http_set_ssl_ctx(cl, ssl_ops, ssl_ctx, verify);
 	}
+
+	if (timeout)
+		cl->timeout_msecs = timeout * 1000;
+
+	rc = uclient_connect(cl);
+	if (rc)
+		return rc;
+
+	msg_connecting(cl);
+
+	if (retry) {
+		/* Keep the method and headers of the request that reached this URL. */
+		rc = uclient_http_set_range_offset(cl, 0);
+		if (rc)
+			return rc;
+		if (redirects)
+			return uclient_request(cl);
+	} else {
+		rc = init_request_headers(cl);
+		if (rc)
+			return rc;
+	}
+
 	if (post_data) {
 		uclient_write(cl, post_data, strlen(post_data));
 	}
@@ -432,8 +545,6 @@ static int init_request(struct uclient *cl)
 
 static void request_done(struct uclient *cl)
 {
-	const char *proxy_url;
-
 	if (n_urls) {
 		/*
 		 * Close the finished per-URL file before starting the next URL.
@@ -444,17 +555,12 @@ static void request_done(struct uclient *cl)
 			close(output_fd);
 			output_fd = -1;
 		}
-		proxy_url = get_proxy_url(*urls);
-		if (proxy_url) {
-			uclient_set_url(cl, proxy_url, NULL);
-			uclient_set_proxy_url(cl, *urls, auth_str);
-		} else {
-			uclient_set_url(cl, *urls, auth_str);
-		}
+		error_ret = set_request_url(&cl, *urls);
 		n_urls--;
 		urls++;
 		cur_resume = resume;
-		error_ret = init_request(cl);
+		if (!error_ret)
+			error_ret = init_request(cl, false);
 		if (error_ret == 0)
 			return;
 	}
@@ -522,6 +628,12 @@ static void handle_uclient_error(struct uclient *cl, int code)
 		type = "Connection timed out";
 		error_ret = 4;
 		break;
+	case UCLIENT_ERROR_PROXY:
+		if (!quiet)
+			fprintf(stderr, "Proxy CONNECT failed: HTTP %d\n", cl->status_code);
+		error_ret = 8;
+		request_done(cl);
+		return;
 	case UCLIENT_ERROR_SSL_INVALID_CERT:
 		type = "Invalid SSL certificate";
 		ignore = !verify;
@@ -553,6 +665,35 @@ static const struct uclient_cb cb = {
 	.error = handle_uclient_error,
 	.log_msg = handle_uclient_log_msg,
 };
+
+static int set_request_url(struct uclient **cl, const char *url)
+{
+	const char *path = url + strcspn(url, "/?#");
+	const char *target = url;
+	char *absolute = NULL;
+	int ret = 1;
+
+	if (path == url || path[-1] != ':' || *path != '/') {
+		if (asprintf(&absolute, "http://%s", url) < 0) {
+			fprintf(stderr, "Failed to set URL '%s'\n", url);
+			return 1;
+		}
+		target = absolute;
+	}
+
+	if (!*cl)
+		*cl = uclient_new(target, auth_str, &cb);
+
+	if (!*cl)
+		fprintf(stderr, "Failed to allocate uclient context\n");
+	else if (uclient_set_url_with_proxy(*cl, target, auth_str, get_proxy_url))
+		fprintf(stderr, "Failed to set URL '%s'\n", url);
+	else
+		ret = 0;
+
+	free(absolute);
+	return ret;
+}
 
 static void usage(const char *progname)
 {
@@ -681,7 +822,6 @@ static const struct option longopts[] = {
 int main(int argc, char **argv)
 {
 	const char *progname = argv[0];
-	const char *proxy_url;
 	char *username = NULL;
 	char *password = NULL;
 	struct uclient *cl = NULL;
@@ -689,7 +829,7 @@ int main(int argc, char **argv)
 	bool has_cert = false;
 	struct header *h, *th;
 	char *tmp;
-	int i, ch;
+	int ch;
 	int rc;
 	int af = -1;
 	int debug_level = 0;
@@ -902,15 +1042,6 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	if (!ssl_ctx) {
-		for (i = 0; i < argc; i++) {
-			if (!strncmp(argv[i], "https", 5)) {
-				no_ssl(progname);
-				goto out;
-			}
-		}
-	}
-
 	urls = argv + 1;
 	n_urls = argc - 1;
 
@@ -927,30 +1058,23 @@ int main(int argc, char **argv)
 	if (!quiet)
 		fprintf(stderr, "Downloading '%s'\n", argv[0]);
 
-	proxy_url = get_proxy_url(argv[0]);
-	if (proxy_url) {
-		cl = uclient_new(proxy_url, NULL, &cb);
-		if (cl)
-		    uclient_set_proxy_url(cl, argv[0], auth_str);
-	} else {
-		cl = uclient_new(argv[0], auth_str, &cb);
-	}
-	if (!cl) {
-		fprintf(stderr, "Failed to allocate uclient context\n");
-		error_ret = 1;
+	error_ret = set_request_url(&cl, argv[0]);
+	if (error_ret)
 		goto out;
-	}
+
 	if (af >= 0)
-	    uclient_http_set_address_family(cl, af);
+		uclient_http_set_address_family(cl, af);
 
 	if (ssl_ctx && default_certs)
 		init_ca_cert();
 
 	cur_resume = resume;
-	rc = init_request(cl);
+	rc = init_request(cl, false);
 	if (!rc) {
 		/* no error received, we can enter main loop */
 		uloop_run();
+	} else if (rc == UCLIENT_ERROR_MISSING_SSL_CONTEXT && !ssl_ctx) {
+		no_ssl(progname);
 	} else {
 		fprintf(stderr, "Failed to send request: %s\n", strerror(rc));
 		error_ret = 4;
