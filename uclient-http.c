@@ -34,6 +34,14 @@
 #include "uclient-utils.h"
 #include "uclient-backend.h"
 
+/*
+ * The header parser only looks at the first ustream read buffer, so every
+ * response header line has to fit into a single buffer. The libubox default
+ * of 4 KiB is too small, e.g. github.com sends a Content-Security-Policy
+ * header line of more than 4 KiB.
+ */
+#define UCLIENT_HTTP_READ_BUF_LEN	(16 * 1024)
+
 enum auth_type {
 	AUTH_TYPE_UNKNOWN,
 	AUTH_TYPE_NONE,
@@ -933,6 +941,7 @@ static int uclient_setup_http(struct uclient_http *uh)
 	uh->ssl = false;
 
 	us->string_data = true;
+	us->r.buffer_len = UCLIENT_HTTP_READ_BUF_LEN;
 	us->notify_state = uclient_notify_state;
 	us->notify_read = uclient_notify_read;
 	us->notify_write = uclient_notify_write;
@@ -1019,6 +1028,7 @@ static int uclient_setup_https(struct uclient_http *uh)
 		return UCLIENT_ERROR_CONNECT;
 
 	us->string_data = true;
+	us->r.buffer_len = UCLIENT_HTTP_READ_BUF_LEN;
 	us->notify_state = uclient_ssl_notify_state;
 	us->notify_read = uclient_ssl_notify_read;
 	us->notify_write = uclient_ssl_notify_write;
