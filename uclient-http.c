@@ -696,6 +696,7 @@ uclient_http_send_headers(struct uclient_http *uh)
 	struct blob_attr *cur;
 	enum request_type req_type = uh->req_type;
 	bool literal_ipv6;
+	int host_len;
 	int err;
 	size_t rem;
 
@@ -707,12 +708,15 @@ uclient_http_send_headers(struct uclient_http *uh)
 
 	literal_ipv6 = strchr(url->host, ':');
 
+	/* The zone ID must not be sent on the wire (RFC 4007, section 11.2) */
+	host_len = literal_ipv6 ? strcspn(url->host, "%") : strlen(url->host);
+
 	ustream_printf(uh->us,
 		"%s %s HTTP/1.1\r\n"
-		"Host: %s%s%s%s%s\r\n",
+		"Host: %s%.*s%s%s%s\r\n",
 		request_types[req_type], url->location,
 		literal_ipv6 ? "[" : "",
-		url->host,
+		host_len, url->host,
 		literal_ipv6 ? "]" : "",
 		url->port ? ":" : "",
 		url->port ? url->port : "");
