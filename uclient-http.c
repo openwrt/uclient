@@ -36,9 +36,12 @@
 
 /*
  * The header parser only looks at the first ustream read buffer, so every
- * response header line has to fit into a single buffer. The libubox default
- * of 4 KiB is too small, e.g. github.com sends a Content-Security-Policy
- * header line of more than 4 KiB.
+ * response header line has to fit into a single buffer. To detect folded
+ * header lines the parser also needs the first byte of the next line, so a
+ * line including its CRLF can be at most one byte shorter than the buffer.
+ * Longer lines make the request fail. The libubox default of 4 KiB is too
+ * small, e.g. github.com sends a Content-Security-Policy header line of more
+ * than 4 KiB.
  */
 #define UCLIENT_HTTP_READ_BUF_LEN	(16 * 1024)
 
@@ -850,7 +853,7 @@ static void __uclient_notify_read(struct uclient_http *uh)
 		do {
 			sep = strchr(data, '\n');
 			if (!sep)
-				break;
+				goto incomplete;
 
 			next = sep + 1;
 			if (sep > data && sep[-1] == '\r')
@@ -859,7 +862,7 @@ static void __uclient_notify_read(struct uclient_http *uh)
 			/* Check for multi-line HTTP headers */
 			if (sep > data) {
 				if (!*next)
-					return;
+					goto incomplete;
 
 				if (isspace((unsigned char)*next) && *next != '\r' && *next != '\n') {
 					sep[0] = ' ';
@@ -896,6 +899,12 @@ static void __uclient_notify_read(struct uclient_http *uh)
 		uloop_timeout_cancel(&uc->connection_timeout);
 		uclient_backend_read_notify(uc);
 	}
+	return;
+
+incomplete:
+	/* header line does not fit into the read buffer, it will never complete */
+	if (!uh->eof && ustream_read_buf_full(uh->us))
+		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
 }
 
 static void __uclient_notify_write(struct uclient_http *uh)
