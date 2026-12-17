@@ -451,7 +451,7 @@ static void __uclient_backend_change_state(struct uloop_timeout *timeout)
 static void uclient_backend_change_state(struct uclient *cl)
 {
 	cl->timeout.cb = __uclient_backend_change_state;
-	uloop_timeout_set(&cl->timeout, 1);
+	uloop_timeout_set(&cl->timeout, 0);
 }
 
 void __hidden uclient_backend_set_error(struct uclient *cl, int code)
