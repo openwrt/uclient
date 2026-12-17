@@ -44,7 +44,7 @@ struct uclient_url *uclient_get_url(const char *url_str, const char *auth_str);
 struct uclient_url *uclient_get_url_location(struct uclient_url *url, const char *location);
 static inline void uclient_backend_read_notify(struct uclient *cl)
 {
-	uloop_timeout_set(&cl->read_notify, 1);
+	uloop_timeout_set(&cl->read_notify, 0);
 }
 
 #endif
