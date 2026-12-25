@@ -684,6 +684,7 @@ int main(int argc, char **argv)
 	const char *proxy_url;
 	char *username = NULL;
 	char *password = NULL;
+	struct sigaction sigint, sigterm;
 	struct uclient *cl = NULL;
 	int longopt_idx = 0;
 	bool has_cert = false;
@@ -914,7 +915,16 @@ int main(int argc, char **argv)
 	urls = argv + 1;
 	n_urls = argc - 1;
 
+	/*
+	 * uloop only ends its loop on SIGINT and SIGTERM, and forgets a signal
+	 * that arrives before uloop_run(). Keep the original actions instead,
+	 * there is nothing to clean up.
+	 */
+	sigaction(SIGINT, NULL, &sigint);
+	sigaction(SIGTERM, NULL, &sigterm);
 	uloop_init();
+	sigaction(SIGINT, &sigint, NULL);
+	sigaction(SIGTERM, &sigterm, NULL);
 
 	if (username) {
 		rc = asprintf(&auth_str, "%s:%s", username, password ? password : "");
