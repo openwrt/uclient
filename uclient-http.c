@@ -1045,8 +1045,10 @@ static int uclient_setup_https(struct uclient_http *uh)
 	uh->ussl.notify_verify_error = uclient_ssl_notify_verify_error;
 	uh->ussl.notify_connected = uclient_ssl_notify_connected;
 	uh->ussl.server_name = uh->uc.url->host;
+	uh->ussl.peer_cn = strdup(uh->uc.url->host);
+	if (!uh->ussl.peer_cn)
+		return UCLIENT_ERROR_CONNECT;
 	uh->ssl_ops->init_fd(&uh->ussl, uh->fd, uh->ssl_ctx, false);
-	uh->ssl_ops->set_peer_cn(&uh->ussl, uh->uc.url->host);
 
 	return 0;
 }
