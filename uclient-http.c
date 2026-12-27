@@ -410,7 +410,8 @@ static char *digest_unquote_sep(char **str)
 			break;
 		}
 
-		if (*cur == '\\')
+		/* a trailing backslash must not escape the string terminator */
+		if (*cur == '\\' && cur[1])
 			cur++;
 
 		*(out++) = *(cur++);
