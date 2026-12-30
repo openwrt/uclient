@@ -55,10 +55,10 @@ static void free_uclient(void *ptr)
 		return;
 
 	ucl = cl->priv;
-	if (ucl->ssl_ctx)
-		ucl->ssl_ops->context_free(ucl->ssl_ctx);
 	ucv_array_set(registry, ucl->idx, NULL);
 	uclient_free(cl);
+	if (ucl->ssl_ctx)
+		ucl->ssl_ops->context_free(ucl->ssl_ctx);
 	free(ucl);
 }
 
