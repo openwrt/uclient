@@ -12,6 +12,7 @@ CASES = {
     'kept open': (OK, False, OK),
     'closed after a complete response': (OK, True, OK),
     'closed inside a chunk': (CHUNKED + b'a\r\nhello', True, OK),
+    'closed after a chunk': (CHUNKED + b'5\r\nhello\r\n', True, OK),
 }
 
 

@@ -229,6 +229,25 @@ static bool uclient_http_bodyless_response(struct uclient_http *uh)
 	       uh->uc.status_code == 304;
 }
 
+/* the buffer holds only a part of the next chunk size line */
+static bool uclient_http_chunk_size_incomplete(struct uclient_http *uh)
+{
+	char *data;
+	int len;
+
+	if (uh->state != HTTP_STATE_RECV_DATA || uh->read_chunked != 0)
+		return false;
+
+	data = ustream_get_read_buf(uh->us, &len);
+	if (!data || !len)
+		return false;
+
+	if (data[0] == '\r' && data[1] == '\n')
+		data += 2;
+
+	return !strstr(data, "\r\n");
+}
+
 static void uclient_notify_eof(struct uclient_http *uh)
 {
 	struct ustream *us = uh->us;
@@ -240,7 +259,9 @@ static void uclient_notify_eof(struct uclient_http *uh)
 		if (!us->eof && !us->write_error)
 			return;
 
-		if (ustream_pending_data(us, false))
+		/* after a close, the rest of a chunk size line will never arrive */
+		if (ustream_pending_data(us, false) &&
+		    !uclient_http_chunk_size_incomplete(uh))
 			return;
 	}
 
@@ -1239,8 +1260,10 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 		}
 
 		sep = strstr(data, "\r\n");
-		if (!sep)
-			return 0;
+		if (!sep) {
+			len = 0;
+			goto out;
+		}
 
 		*sep = 0;
 		errno = 0;
@@ -1288,9 +1311,10 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 	if (read_len > 0)
 		ustream_consume(uh->us, read_len);
 
+out:
 	uclient_notify_eof(uh);
 
-	/* Now that we consumed something and if this isn't EOF, start timer again */
+	/* The user had its turn and if this isn't EOF, start timer again */
 	if (!uh->uc.eof && !cl->connection_timeout.pending)
 		uloop_timeout_set(&cl->connection_timeout, cl->timeout_msecs);
 

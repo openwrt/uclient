@@ -15,3 +15,7 @@ check that a second request does not use a connection that the server has closed
   request 1: cut off
   request 2: complete
   connections: 2
+  closed after a chunk:
+  request 1: cut off
+  request 2: complete
+  connections: 2
