@@ -45,6 +45,9 @@
  */
 #define UCLIENT_HTTP_READ_BUF_LEN	(16 * 1024)
 
+/* maximum length of the credentials and of the challenge */
+#define AUTH_MAX_LEN 512
+
 enum auth_type {
 	AUTH_TYPE_UNKNOWN,
 	AUTH_TYPE_NONE,
@@ -378,7 +381,7 @@ uclient_http_add_auth_basic(struct uclient_http *uh)
 	int auth_len = strlen(url->auth);
 	char *auth_buf;
 
-	if (auth_len > 512)
+	if (auth_len > AUTH_MAX_LEN)
 		return -EINVAL;
 
 	auth_buf = alloca(base64_len(auth_len) + 1);
@@ -496,6 +499,71 @@ get_cnonce(char *dest)
 	return 0;
 }
 
+struct digest_challenge {
+	const char *realm;
+	const char *qop;
+	const char *nonce;
+	const char *opaque;
+};
+
+/*
+ * Parse the Digest challenge in auth_str. The values in c point into buf, which
+ * must have space for AUTH_MAX_LEN bytes.
+ */
+static int
+digest_parse_challenge(const char *auth_str, char *buf, struct digest_challenge *c)
+{
+	char *next = buf;
+
+	memset(c, 0, sizeof(*c));
+
+	if (strlen(auth_str) >= AUTH_MAX_LEN)
+		return -EINVAL;
+
+	strcpy(buf, auth_str);
+
+	/* skip auth type */
+	strsep(&next, " ");
+	if (!next)
+		return -EINVAL;
+
+	while (*next) {
+		const char **dest = NULL;
+		const char *tmp;
+
+		while (*next && isspace((unsigned char)*next))
+			next++;
+
+		if (strmatch(&next, "realm"))
+			dest = &c->realm;
+		else if (strmatch(&next, "qop"))
+			dest = &c->qop;
+		else if (strmatch(&next, "nonce"))
+			dest = &c->nonce;
+		else if (strmatch(&next, "opaque"))
+			dest = &c->opaque;
+		else if (strmatch(&next, "stale") ||
+			 strmatch(&next, "algorithm") ||
+			 strmatch(&next, "auth-param")) {
+			digest_sep(&next);
+			continue;
+		} else if (strmatch(&next, "domain") ||
+			 strmatch(&next, "qop-options"))
+			dest = &tmp;
+		else {
+			digest_sep(&next);
+			continue;
+		}
+
+		*dest = digest_value(&next);
+	}
+
+	if (!c->realm || !c->qop || !c->nonce)
+		return -EINVAL;
+
+	return 0;
+}
+
 static void add_field(char **buf, int *ofs, int *len, const char *name, const char *val)
 {
 	int available = *len - *ofs;
@@ -536,9 +604,10 @@ static int
 uclient_http_add_auth_digest(struct uclient_http *uh)
 {
 	struct uclient_url *url = uclient_http_request_url(uh);
-	const char *realm = NULL, *opaque = NULL;
+	struct digest_challenge challenge;
+	char challenge_buf[AUTH_MAX_LEN];
 	const char *user, *password;
-	char *buf, *next;
+	char *buf;
 	int len, ofs;
 	int err = 0;
 
@@ -553,69 +622,16 @@ uclient_http_add_auth_digest(struct uclient_http *uh)
 		.auth_hash = ahash,
 	};
 
-	len = strlen(uh->auth_str) + 1;
-	if (len > 512) {
-		err = -EINVAL;
+	err = digest_parse_challenge(uh->auth_str, challenge_buf, &challenge);
+	if (err)
 		goto fail;
-	}
-
-	buf = alloca(len);
-	if (!buf) {
-		err = -ENOMEM;
-		goto fail;
-	}
-
-	strcpy(buf, uh->auth_str);
-
-	/* skip auth type */
-	strsep(&buf, " ");
-	if (!buf) {
-		err = -EINVAL;
-		goto fail;
-	}
-
-	next = buf;
-	while (*next) {
-		const char **dest = NULL;
-		const char *tmp;
-
-		while (*next && isspace((unsigned char)*next))
-			next++;
-
-		if (strmatch(&next, "realm"))
-			dest = &realm;
-		else if (strmatch(&next, "qop"))
-			dest = &data.qop;
-		else if (strmatch(&next, "nonce"))
-			dest = &data.nonce;
-		else if (strmatch(&next, "opaque"))
-			dest = &opaque;
-		else if (strmatch(&next, "stale") ||
-			 strmatch(&next, "algorithm") ||
-			 strmatch(&next, "auth-param")) {
-			digest_sep(&next);
-			continue;
-		} else if (strmatch(&next, "domain") ||
-			 strmatch(&next, "qop-options"))
-			dest = &tmp;
-		else {
-			digest_sep(&next);
-			continue;
-		}
-
-		*dest = digest_value(&next);
-	}
-
-	if (!realm || !data.qop || !data.nonce) {
-		err = -EINVAL;
-		goto fail;
-	}
 
 	sprintf(nc_str, "%08x", ++uh->nc);
 	err = get_cnonce(cnonce_str);
 	if (err)
 		goto fail;
 
+	data.nonce = challenge.nonce;
 	data.qop = "auth";
 	data.uri = url->location;
 	data.method = request_types[uh->req_type];
@@ -645,7 +661,7 @@ uclient_http_add_auth_digest(struct uclient_http *uh)
 		password = "";
 	}
 
-	http_digest_calculate_auth_hash(ahash, user, realm, password);
+	http_digest_calculate_auth_hash(ahash, user, challenge.realm, password);
 	http_digest_calculate_response(hash, &data);
 
 	buf = NULL;
@@ -653,13 +669,13 @@ uclient_http_add_auth_digest(struct uclient_http *uh)
 	ofs = 0;
 
 	add_field(&buf, &ofs, &len, "username", user);
-	add_field(&buf, &ofs, &len, "realm", realm);
+	add_field(&buf, &ofs, &len, "realm", challenge.realm);
 	add_field(&buf, &ofs, &len, "nonce", data.nonce);
 	add_field(&buf, &ofs, &len, "uri", data.uri);
 	add_field(&buf, &ofs, &len, "cnonce", data.cnonce);
 	add_field(&buf, &ofs, &len, "response", hash);
-	if (opaque)
-		add_field(&buf, &ofs, &len, "opaque", opaque);
+	if (challenge.opaque)
+		add_field(&buf, &ofs, &len, "opaque", challenge.opaque);
 
 	ustream_printf(uh->us, "Authorization: Digest nc=%s, qop=%s%s\r\n", data.nc, data.qop, buf);
 
@@ -690,6 +706,27 @@ uclient_http_add_auth_header(struct uclient_http *uh)
 	return 0;
 }
 
+/* check whether the challenge of a 401 response can be answered */
+static bool
+uclient_http_can_authenticate(struct uclient_http *uh)
+{
+	struct uclient_url *url = uclient_http_request_url(uh);
+	struct digest_challenge challenge;
+	char buf[AUTH_MAX_LEN];
+
+	if (!url->auth)
+		return false;
+
+	switch (uh->auth_type) {
+	case AUTH_TYPE_BASIC:
+		return strlen(url->auth) <= AUTH_MAX_LEN;
+	case AUTH_TYPE_DIGEST:
+		return !digest_parse_challenge(uh->auth_str, buf, &challenge);
+	default:
+		return false;
+	}
+}
+
 static int
 uclient_http_send_headers(struct uclient_http *uh)
 {
@@ -702,6 +739,9 @@ uclient_http_send_headers(struct uclient_http *uh)
 
 	if (uh->state >= HTTP_STATE_HEADERS_SENT)
 		return 0;
+
+	if (!uh->us)
+		return -ENOTCONN;
 
 	if (uh->uc.proxy_url)
 		url = uh->uc.proxy_url;
@@ -744,9 +784,14 @@ static void uclient_http_process_headers_cb(struct uloop_timeout *timeout)
 	uclient_http_process_headers(uh);
 
 	if (auth_type == AUTH_TYPE_UNKNOWN && uh->uc.status_code == 401 &&
-	    !uclient_request_supports_body(uh->req_type)) {
-		uclient_http_connect(&uh->uc);
-		uclient_http_send_headers(uh);
+	    !uclient_request_supports_body(uh->req_type) &&
+	    uclient_http_can_authenticate(uh)) {
+		if (uclient_http_connect(&uh->uc) || uclient_http_send_headers(uh)) {
+			uclient_http_disconnect(uh);
+			uh->state = HTTP_STATE_ERROR;
+			uclient_backend_set_error(&uh->uc, UCLIENT_ERROR_CONNECT);
+			return;
+		}
 		uh->state = HTTP_STATE_REQUEST_DONE;
 		return;
 	}
@@ -1074,6 +1119,10 @@ static int uclient_http_connect(struct uclient *cl)
 	else
 		ret = uclient_setup_http(uh);
 
+	/* do not keep a stream that was never initialized */
+	if (ret)
+		uclient_http_disconnect(uh);
+
 	return ret;
 }
 
@@ -1385,6 +1434,9 @@ static int
 uclient_http_pending_bytes(struct uclient *cl, bool write)
 {
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
+
+	if (!uh->us)
+		return 0;
 
 	return ustream_pending_data(uh->us, write);
 }
