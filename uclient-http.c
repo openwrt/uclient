@@ -1058,7 +1058,8 @@ static int uclient_http_connect(struct uclient *cl)
 	bool ssl = cl->url->prefix == PREFIX_HTTPS;
 	int ret;
 
-	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl)
+	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl ||
+	    (uh->us && (uh->us->eof || uh->us->write_error)))
 		uclient_http_disconnect(uh);
 
 	uclient_http_init_request(uh);
