@@ -26,4 +26,12 @@ a backslash at the end of the challenge does not escape the string terminator:
   $ uc -q -O - $url/nonce-backslash
   [8]
 
+a redirect to a URL with control characters in the credentials is not followed:
+
+  $ uc -q -O - $url/control-chars
+  [8]
+
+  $ uc -O - $url/control-chars 2>&1 | grep error
+  HTTP error 302
+
   $ kill $server_pid

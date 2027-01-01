@@ -8,6 +8,7 @@
 #
 #   /<name>          redirect to a URL with credentials, together with the
 #                    challenge <name> from the list below
+#   /control-chars   the same with a line break in the user name
 #   /401/<name>      request authentication with the challenge <name>
 #   /401-and-close   stop listening and request authentication, the client can
 #                    not connect again
@@ -23,6 +24,7 @@ import sys
 CHALLENGES = {
     "/basic": 'Basic realm="test"',
     "/plain": r'Digest realm="test", qop="auth", nonce="abc"',
+    "/control-chars": 'Digest realm="test", qop="auth", nonce="abc"',
     "/no-qop": 'Digest realm="test", nonce="abc"',
     "/escaped-quote": r'Digest realm="te\"st", qop="auth", nonce="abc"',
     "/realm-backslash": 'Digest qop="auth", nonce="abc", realm="aaaaaaaaaaaaaaaa\\',
@@ -41,7 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in CHALLENGES:
-            location = "http://user:pass@127.0.0.1:%d/auth" % self.server.server_port
+            user = "us%0d%0aer" if self.path == "/control-chars" else "user"
+            location = "http://%s:pass@127.0.0.1:%d/auth" % (user, self.server.server_port)
             self.reply(302, [("Location", location),
                              ("WWW-Authenticate", CHALLENGES[self.path])])
         elif self.path == "/401-and-close":

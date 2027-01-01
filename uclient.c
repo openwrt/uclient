@@ -15,6 +15,7 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+#include <ctype.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <libubox/ustream-ssl.h>
@@ -62,6 +63,7 @@ __uclient_get_url(const struct uclient_backend *backend,
 {
 	struct uclient_url *url;
 	char *host_buf, *uri_buf, *auth_buf, *next;
+	int i, auth_len;
 
 	url = calloc_a(sizeof(*url),
 		&host_buf, host_len + 1,
@@ -81,8 +83,14 @@ __uclient_get_url(const struct uclient_backend *backend,
 		*next = 0;
 		url->host = next + 1;
 
-		if (uclient_urldecode(host_buf, host_buf, false) < 0)
+		auth_len = uclient_urldecode(host_buf, host_buf, false);
+		if (auth_len < 0)
 			goto free;
+
+		/* RFC 7617, section 2: no control characters in the credentials */
+		for (i = 0; i < auth_len; i++)
+			if (iscntrl((unsigned char)host_buf[i]))
+				goto free;
 
 		url->auth = host_buf;
 	}
