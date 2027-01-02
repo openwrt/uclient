@@ -229,6 +229,25 @@ static bool uclient_http_bodyless_response(struct uclient_http *uh)
 	       uh->uc.status_code == 304;
 }
 
+/* the buffer holds only a part of the next chunk size line */
+static bool uclient_http_chunk_size_incomplete(struct uclient_http *uh)
+{
+	char *data;
+	int len;
+
+	if (uh->state != HTTP_STATE_RECV_DATA || uh->read_chunked != 0)
+		return false;
+
+	data = ustream_get_read_buf(uh->us, &len);
+	if (!data || !len)
+		return false;
+
+	if (data[0] == '\r' && data[1] == '\n')
+		data += 2;
+
+	return !strstr(data, "\r\n");
+}
+
 static void uclient_notify_eof(struct uclient_http *uh)
 {
 	struct ustream *us = uh->us;
@@ -240,13 +259,13 @@ static void uclient_notify_eof(struct uclient_http *uh)
 		if (!us->eof && !us->write_error)
 			return;
 
-		if (ustream_pending_data(us, false))
+		/* after a close, the rest of a chunk size line will never arrive */
+		if (ustream_pending_data(us, false) &&
+		    !uclient_http_chunk_size_incomplete(uh))
 			return;
 	}
 
-	if (uclient_http_bodyless_response(uh) ||
-	    (uh->content_length < 0 && uh->read_chunked >= 0) ||
-	    uh->content_length == 0)
+	if (uclient_http_bodyless_response(uh) || uh->content_length == 0)
 		uh->uc.data_eof = true;
 
 	uclient_backend_set_eof(&uh->uc);
@@ -744,7 +763,12 @@ static void uclient_http_process_headers_cb(struct uloop_timeout *timeout)
 
 	if (auth_type == AUTH_TYPE_UNKNOWN && uh->uc.status_code == 401 &&
 	    !uclient_request_supports_body(uh->req_type)) {
-		uclient_http_connect(&uh->uc);
+		if (uclient_http_connect(&uh->uc)) {
+			uclient_http_disconnect(uh);
+			uh->state = HTTP_STATE_ERROR;
+			uclient_backend_set_error(&uh->uc, UCLIENT_ERROR_CONNECT);
+			return;
+		}
 		uclient_http_send_headers(uh);
 		uh->state = HTTP_STATE_REQUEST_DONE;
 		return;
@@ -885,7 +909,7 @@ static void __uclient_notify_read(struct uclient_http *uh)
 				return;
 
 			data = ustream_get_read_buf(uh->us, &len);
-		} while (data && uh->state == HTTP_STATE_RECV_HEADERS);
+		} while (data && uh->state < HTTP_STATE_PROCESS_HEADERS);
 
 		if (!len)
 			return;
@@ -1051,13 +1075,44 @@ static int uclient_setup_https(struct uclient_http *uh)
 	return 0;
 }
 
+/* Drop what is left of the last response. Returns false if that isn't possible. */
+static bool uclient_http_drop_trailer(struct uclient_http *uh)
+{
+	char *data, *end;
+	int len;
+
+	/* an empty line ends a chunked response, a trailer can come before it */
+	if (uh->read_chunked == 0 && !uclient_http_bodyless_response(uh)) {
+		data = ustream_get_read_buf(uh->us, &len);
+		if (!data)
+			return false;
+
+		end = data;
+		if (strncmp(data, "\r\n", 2) != 0) {
+			end = strstr(data, "\r\n\r\n");
+			if (!end)
+				return false;
+
+			end += 2;
+		}
+
+		ustream_consume(uh->us, end + 2 - data);
+	}
+
+	return !ustream_pending_data(uh->us, false);
+}
+
 static int uclient_http_connect(struct uclient *cl)
 {
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
 	bool ssl = cl->url->prefix == PREFIX_HTTPS;
 	int ret;
 
-	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl)
+	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl ||
+	    (uh->us && (uh->us->eof || uh->us->write_error)))
+		uclient_http_disconnect(uh);
+
+	if (uh->us && !uclient_http_drop_trailer(uh))
 		uclient_http_disconnect(uh);
 
 	uclient_http_init_request(uh);
@@ -1211,7 +1266,7 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 	int read_len = 0;
 	char *data, *data_end;
 
-	if (uh->state < HTTP_STATE_RECV_DATA || !uh->us)
+	if (uh->state < HTTP_STATE_RECV_DATA || !uh->us || uh->eof)
 		return 0;
 
 	data = ustream_get_read_buf(uh->us, &read_len);
@@ -1235,8 +1290,10 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 		}
 
 		sep = strstr(data, "\r\n");
-		if (!sep)
-			return 0;
+		if (!sep) {
+			len = 0;
+			goto out;
+		}
 
 		*sep = 0;
 		errno = 0;
@@ -1284,9 +1341,10 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 	if (read_len > 0)
 		ustream_consume(uh->us, read_len);
 
+out:
 	uclient_notify_eof(uh);
 
-	/* Now that we consumed something and if this isn't EOF, start timer again */
+	/* The user had its turn and if this isn't EOF, start timer again */
 	if (!uh->uc.eof && !cl->connection_timeout.pending)
 		uloop_timeout_set(&cl->connection_timeout, cl->timeout_msecs);
 
