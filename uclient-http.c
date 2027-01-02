@@ -909,7 +909,7 @@ static void __uclient_notify_read(struct uclient_http *uh)
 				return;
 
 			data = ustream_get_read_buf(uh->us, &len);
-		} while (data && uh->state == HTTP_STATE_RECV_HEADERS);
+		} while (data && uh->state < HTTP_STATE_PROCESS_HEADERS);
 
 		if (!len)
 			return;

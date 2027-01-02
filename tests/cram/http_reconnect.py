@@ -10,6 +10,8 @@ CHUNKED = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
 # name: (first response, whether the server then closes, second response)
 CASES = {
     'kept open': (OK, False, OK),
+    'kept open, chunked': (CHUNKED + b'5\r\nhello\r\n0\r\n\r\n', False, OK),
+    'kept open, empty line before the response': (OK, False, b'\r\n' + OK),
     'closed after a complete response': (OK, True, OK),
     'closed inside a chunk': (CHUNKED + b'a\r\nhello', True, OK),
     'closed after a chunk': (CHUNKED + b'5\r\nhello\r\n', True, OK),

@@ -1,9 +1,17 @@
-check that a second request does not use a connection that the server has closed:
+check a second request on a connection that is still open or that the server has closed:
 
   $ [ -n "$BUILD_BIN_DIR" ] && export PATH="$BUILD_BIN_DIR:$PATH"
   $ python3 "$TESTDIR/http_reconnect.py" \
   >   valgrind --quiet --leak-check=full --error-exitcode=99 http-reconnect
   kept open:
+  request 1: complete
+  request 2: complete
+  connections: 1
+  kept open, chunked:
+  request 1: complete
+  request 2: complete
+  connections: 1
+  kept open, empty line before the response:
   request 1: complete
   request 2: complete
   connections: 1
