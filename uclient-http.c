@@ -742,7 +742,12 @@ static void uclient_http_process_headers_cb(struct uloop_timeout *timeout)
 
 	if (auth_type == AUTH_TYPE_UNKNOWN && uh->uc.status_code == 401 &&
 	    !uclient_request_supports_body(uh->req_type)) {
-		uclient_http_connect(&uh->uc);
+		if (uclient_http_connect(&uh->uc)) {
+			uclient_http_disconnect(uh);
+			uh->state = HTTP_STATE_ERROR;
+			uclient_backend_set_error(&uh->uc, UCLIENT_ERROR_CONNECT);
+			return;
+		}
 		uclient_http_send_headers(uh);
 		uh->state = HTTP_STATE_REQUEST_DONE;
 		return;
