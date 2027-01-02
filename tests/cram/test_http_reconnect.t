@@ -15,6 +15,14 @@ check a second request on a connection that is still open or that the server has
   request 1: complete
   request 2: complete
   connections: 1
+  kept open, chunked with a trailer:
+  request 1: complete
+  request 2: complete
+  connections: 1
+  closed instead of a second response:
+  request 1: complete
+  request 2: cut off
+  connections: 1
   closed after a complete response:
   request 1: complete
   request 2: complete

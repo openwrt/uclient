@@ -1075,6 +1075,33 @@ static int uclient_setup_https(struct uclient_http *uh)
 	return 0;
 }
 
+/* Drop what is left of the last response. Returns false if that isn't possible. */
+static bool uclient_http_drop_trailer(struct uclient_http *uh)
+{
+	char *data, *end;
+	int len;
+
+	/* an empty line ends a chunked response, a trailer can come before it */
+	if (uh->read_chunked == 0 && !uclient_http_bodyless_response(uh)) {
+		data = ustream_get_read_buf(uh->us, &len);
+		if (!data)
+			return false;
+
+		end = data;
+		if (strncmp(data, "\r\n", 2) != 0) {
+			end = strstr(data, "\r\n\r\n");
+			if (!end)
+				return false;
+
+			end += 2;
+		}
+
+		ustream_consume(uh->us, end + 2 - data);
+	}
+
+	return !ustream_pending_data(uh->us, false);
+}
+
 static int uclient_http_connect(struct uclient *cl)
 {
 	struct uclient_http *uh = container_of(cl, struct uclient_http, uc);
@@ -1083,6 +1110,9 @@ static int uclient_http_connect(struct uclient *cl)
 
 	if (!cl->eof || uh->disconnect || uh->connection_close || uh->ssl != ssl ||
 	    (uh->us && (uh->us->eof || uh->us->write_error)))
+		uclient_http_disconnect(uh);
+
+	if (uh->us && !uclient_http_drop_trailer(uh))
 		uclient_http_disconnect(uh);
 
 	uclient_http_init_request(uh);

@@ -12,6 +12,10 @@ CASES = {
     'kept open': (OK, False, OK),
     'kept open, chunked': (CHUNKED + b'5\r\nhello\r\n0\r\n\r\n', False, OK),
     'kept open, empty line before the response': (OK, False, b'\r\n' + OK),
+    'kept open, chunked with a trailer': (
+        CHUNKED + b'5\r\nhello\r\n0\r\nA: b\r\n\r\n', False, OK),
+    'closed instead of a second response': (
+        CHUNKED + b'5\r\nhello\r\n0\r\n\r\n', False, b''),
     'closed after a complete response': (OK, True, OK),
     'closed inside a chunk': (CHUNKED + b'a\r\nhello', True, OK),
     'closed after a chunk': (CHUNKED + b'5\r\nhello\r\n', True, OK),
