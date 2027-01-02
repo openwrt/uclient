@@ -30,6 +30,11 @@ ADD_CUSTOM_TARGET(
 	DEPENDS http-server-kill
 )
 
+ADD_EXECUTABLE(http-reconnect http-reconnect.c)
+TARGET_INCLUDE_DIRECTORIES(http-reconnect PRIVATE ${PROJECT_SOURCE_DIR})
+TARGET_LINK_LIBRARIES(http-reconnect uclient ${ubox_library})
+SET_TARGET_PROPERTIES(http-reconnect PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
 ADD_TEST(
 	NAME cram
 	COMMAND ${PYTHON_VENV_CRAM} ${test_cases} ${test_cases_san}
