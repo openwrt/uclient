@@ -4,6 +4,7 @@ check that a chunked body cut off by a close or a stall is reported as an error:
   $ python3 "$TESTDIR/http_truncated.py" \
   >   valgrind --quiet --leak-check=full --error-exitcode=99 uclient-fetch
   complete: OK
+  complete, with a trailer: OK
   cut inside a chunk: OK
   cut after the data of a chunk: OK
   cut before the first chunk: OK

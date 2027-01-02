@@ -1236,7 +1236,7 @@ uclient_http_read(struct uclient *cl, char *buf, unsigned int len)
 	int read_len = 0;
 	char *data, *data_end;
 
-	if (uh->state < HTTP_STATE_RECV_DATA || !uh->us)
+	if (uh->state < HTTP_STATE_RECV_DATA || !uh->us || uh->eof)
 		return 0;
 
 	data = ustream_get_read_buf(uh->us, &read_len);
